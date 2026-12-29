@@ -47,6 +47,8 @@ class TrainDialog(QDialog):
         self.library = training.ModelLibrary(project_dir)
         self._process: Optional[QProcess] = None
         self._setup_queue: List[Tuple[str, List[str]]] = []
+        self._setup_target = ""                      # kurulum bitince benimsenecek
+        self._candidates: List[str] = []             # taranan yorumlayıcılar
         self._phase = "idle"                         # idle | setup | probe | train
         self._probe_buffer = ""
         self._best_path = ""
@@ -73,9 +75,18 @@ class TrainDialog(QDialog):
         env_buttons = QHBoxLayout()
         self.setup_button = QPushButton("Eğitim Ortamını Kur", self)
         self.setup_button.clicked.connect(self.setup_environment)
-        self.browse_python_button = QPushButton("Var Olan Python'u Seç...", self)
+        self.browse_python_button = QPushButton("Başka Bir Python Seç...", self)
+        self.browse_python_button.setToolTip(
+            "Yalnızca ultralytics'i zaten kurulu olan bir Python ortamını "
+            "göstermek için gerekir. Normalde uygulama kendisi bulur.")
         self.browse_python_button.clicked.connect(self.browse_python)
+        self.install_button = QPushButton("Seçili Python'a ultralytics Kur", self)
+        self.install_button.setToolTip(
+            "Seçili Python ortamına ultralytics + onnx kurar (~2 GB).")
+        self.install_button.clicked.connect(self.install_into_selected)
+        self.install_button.setVisible(False)
         env_buttons.addWidget(self.setup_button)
+        env_buttons.addWidget(self.install_button)
         env_buttons.addWidget(self.browse_python_button)
         env_buttons.addStretch(1)
         env_layout.addLayout(env_buttons)
@@ -193,23 +204,43 @@ class TrainDialog(QDialog):
 
     # ---------------------------------------------------------------- ortam
     def _refresh_environment(self):
+        """
+        Kullanıcıya "Python seçiniz" demeden önce kendimiz arıyoruz.
+
+        Sıra: kullanıcının elle seçtiği > proje yanındaki eğitim ortamı >
+        sistemde ultralytics'i kurulu olan ilk yorumlayıcı. Ancak hepsi
+        tükendiğinde manuel seçim gündeme gelir.
+        """
         found = self._train_python or training.find_training_python(self.project_dir)
         if not found:
-            self.env_label.setText(
-                "Eğitim ortamı kurulu değil. <b>Eğitim Ortamını Kur</b> ile proje "
-                "klasörünün yanına kurulur (~2 GB indirme, bir kez). Zaten "
-                "<code>ultralytics</code> kurulu bir Python'unuz varsa onu seçebilirsiniz."
-                + ("<br><b>Not:</b> uygulama .exe olarak çalıştığı için kurulumu "
-                   "başlatmak üzere sistemde kurulu bir Python seçmeniz gerekir."
-                   if training.is_frozen() else ""))
-            self.setup_button.setEnabled(not training.is_frozen()
-                                         or bool(training.base_python()))
+            found, self._candidates = training.discover_training_python(
+                self.project_dir)
+
+        if not found:
+            self.install_button.setVisible(False)
+            self.env_label.setText(self._no_environment_text())
+            # Exe'de bile, kullanıcı dışarıdan bir Python seçtiyse kurulum yapılabilir
+            self.setup_button.setEnabled(
+                bool(training.base_python()) or bool(self._train_python))
             self.start_button.setEnabled(False)
             return
 
         self._train_python = found
         self.env_label.setText(f"Denetleniyor: <code>{found}</code>")
         self._start_probe(found)
+
+    def _no_environment_text(self) -> str:
+        scanned = len(self._candidates)
+        detail = (f"<br><span style='color:#9aa0a6;'>{scanned} Python ortamı "
+                  f"tarandı, hiçbirinde <code>ultralytics</code> yok.</span>"
+                  if scanned else "")
+        frozen_note = ("<br><b>Not:</b> uygulama .exe olarak çalıştığı için "
+                       "kurulumu başlatmak üzere sistemde kurulu bir Python "
+                       "seçmeniz gerekir (<b>Başka Bir Python Seç</b>)."
+                       if training.is_frozen() else "")
+        return ("Eğitim ortamı bulunamadı. <b>Eğitim Ortamını Kur</b> ile proje "
+                "klasörünün yanına kurulur (~2 GB indirme, yalnızca bir kez)."
+                + detail + frozen_note)
 
     def _start_probe(self, python_exe: str):
         self._phase = "probe"
@@ -220,13 +251,19 @@ class TrainDialog(QDialog):
     def _apply_probe(self, info: dict):
         version = info.get("ultralytics")
         if not version:
+            reason = info.get("error") or "içe aktarılamadı"
             self.env_label.setText(
                 f"<code>{self._train_python}</code><br>"
-                f"<span style='color:#c62828;'>ultralytics kurulu değil.</span> "
-                f"'Eğitim Ortamını Kur' ile kurabilirsiniz.")
+                f"<span style='color:#c62828;'>Bu Python ortamında "
+                f"<b>ultralytics</b> yok.</span><br>"
+                f"<span style='color:#9aa0a6;'>{reason}</span><br>"
+                f"Aşağıdaki iki yoldan biri: bu ortama kurun ya da proje "
+                f"yanına ayrı bir eğitim ortamı kurun.")
+            self.install_button.setVisible(True)
             self.start_button.setEnabled(False)
             return
 
+        self.install_button.setVisible(False)
         cuda = info.get("cuda")
         gpu = info.get("gpu") or ""
         hardware = (f"<span style='color:#2e7d32;'>GPU: {gpu}</span>" if cuda
@@ -242,27 +279,99 @@ class TrainDialog(QDialog):
             self.device_combo.setCurrentIndex(1)     # CPU
 
     def browse_python(self):
-        start_dir = os.path.dirname(self._train_python) if self._train_python else ""
+        """
+        Elle Python seçimi — ama kullanıcıyı boşluğa bırakmadan.
+
+        Dosya penceresinden önce ne aradığımızı tarif ediyoruz; sonrasında
+        seçimi hemen doğruluyoruz. Eski davranışta kullanıcı herhangi bir
+        python.exe seçiyor, hiçbir uyarı almıyor ve eğitim sessizce
+        başlamıyordu.
+        """
+        QMessageBox.information(
+            self, "Hangi Python?",
+            "<b>ultralytics</b> paketinin kurulu olduğu Python ortamının "
+            "çalıştırılabilir dosyasını seçin.<br><br>"
+            "Tipik konumlar:<br>"
+            "<code>&lt;ortam&gt;\\Scripts\\python.exe</code> (Windows)<br>"
+            "<code>&lt;ortam&gt;/bin/python</code> (Linux/macOS)<br><br>"
+            "Emin değilseniz bu pencereyi kapatıp <b>Eğitim Ortamını Kur</b> "
+            "deyin; gerekli her şeyi kendisi kurar.")
+
+        start_dir = (os.path.dirname(self._train_python) if self._train_python
+                     else os.path.expanduser("~"))
         path, _ = QFileDialog.getOpenFileName(
-            self, "ultralytics kurulu Python'u seçin", start_dir,
-            "Python (python.exe python3 python)" if os.name == "nt" else "Python (*)")
+            self, "ultralytics kurulu Python ortamını seçin (python.exe)",
+            start_dir,
+            "Python (python.exe pythonw.exe)" if os.name == "nt"
+            else "Python (python python3 python3.*);;Tüm dosyalar (*)")
         if not path:
             return
+
+        if not os.path.basename(path).lower().startswith("python"):
+            QMessageBox.warning(
+                self, "Bu bir Python değil",
+                f"Seçilen dosya: <code>{os.path.basename(path)}</code><br><br>"
+                f"Python yorumlayıcısının kendisini seçmelisiniz.")
+            return
+
+        if not training.has_package(path, "ultralytics"):
+            reply = QMessageBox.question(
+                self, "ultralytics bulunamadı",
+                f"<code>{path}</code><br><br>"
+                f"Bu ortamda <b>ultralytics</b> görünmüyor. Yine de seçilsin mi?"
+                f"<br>(Seçerseniz bu ortama kurma seçeneği sunulur.)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if reply != QMessageBox.Yes:
+                return
+
         self._train_python = path
         self.env_label.setText(f"Denetleniyor: <code>{path}</code>")
         self._start_probe(path)
+
+    def install_into_selected(self):
+        """Seçili Python ortamına ultralytics kurar (yeni ortam açmadan)."""
+        if self._process is not None:
+            QMessageBox.information(self, "Meşgul", "Önce çalışan işlemi durdurun.")
+            return
+        if not self._train_python:
+            return
+        reply = QMessageBox.question(
+            self, "ultralytics kurulsun mu?",
+            f"Şu ortama <b>ultralytics + onnx</b> kurulacak (~2 GB indirme):"
+            f"<br><code>{self._train_python}</code><br><br>Devam edilsin mi?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes:
+            return
+
+        self._setup_queue = [
+            ("ultralytics kuruluyor (~2 GB, bu adım uzun sürer)",
+             training.install_package_command(self._train_python,
+                                              "ultralytics", "onnx")),
+        ]
+        self._setup_target = self._train_python
+        self._phase = "setup"
+        self._set_running(True)
+        self.progress.setRange(0, 0)
+        self.progress.setFormat("ultralytics kuruluyor...")
+        self._run_next_setup_step()
 
     def setup_environment(self):
         if self._process is not None:
             QMessageBox.information(self, "Meşgul", "Önce çalışan işlemi durdurun.")
             return
-        python_exe = training.base_python()
+        # Sırayla: uygulamanın Python'u (kaynaktan çalışırken) -> kullanıcının
+        # seçtiği -> sistemde bulunan ilk yorumlayıcı. Exe'de ilki boştur.
+        python_exe = (training.base_python() or self._train_python
+                      or next(iter(training.candidate_pythons(self.project_dir)),
+                              ""))
         if not python_exe:
             QMessageBox.information(
                 self, "Python gerekli",
                 "Uygulama paketlenmiş olarak çalıştığı için ortamı kuracak bir "
-                "Python bulunamadı. 'Var Olan Python'u Seç' ile sisteminizdeki "
-                "python.exe dosyasını gösterin.")
+                "Python bulunamadı. <b>Başka Bir Python Seç</b> ile "
+                "sisteminizdeki <code>python.exe</code> dosyasını gösterin.<br><br>"
+                "Python kurulu değilse: <code>https://www.python.org/downloads/"
+                "</code> adresinden 3.12 sürümünü kurun.")
             return
         if not self.project_dir:
             QMessageBox.information(self, "Klasör yok", "Önce bir resim klasörü açın.")
@@ -285,6 +394,7 @@ class TrainDialog(QDialog):
 
         env_dir = training.training_env_dir(self.project_dir)
         self._setup_queue = list(training.setup_commands(python_exe, env_dir))
+        self._setup_target = training.venv_python(env_dir)
         self._phase = "setup"
         self._set_running(True)
         self.progress.setRange(0, 0)                 # belirsiz ilerleme
@@ -298,9 +408,14 @@ class TrainDialog(QDialog):
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
             self.progress.setFormat("Ortam hazır")
-            self._append("\n=== Eğitim ortamı kuruldu ===\n")
-            self._train_python = training.venv_python(
-                training.training_env_dir(self.project_dir))
+            self._append("\n=== Kurulum tamamlandı ===\n")
+            # Hangi ortamın hazırlandığını kurulum başlarken kaydetmiştik:
+            # yeni bir venv kurulduysa onu, var olan bir ortama kurulum
+            # yapıldıysa o ortamı benimseriz. Bu ayrım olmadan kullanıcının
+            # kendi seçtiği Python, kurulum sonrası sessizce değişirdi.
+            if self._setup_target:
+                self._train_python = self._setup_target
+                self._setup_target = ""
             self._refresh_environment()
             return
         description, command = self._setup_queue.pop(0)
@@ -366,7 +481,10 @@ class TrainDialog(QDialog):
         process.errorOccurred.connect(self._on_process_error)
         self._process = process
         if log_command:
-            self._append(f"$ {program} {' '.join(arguments)}\n")
+            self._append("$ " + training.quote_command([program, *arguments]) + "\n")
+        # Program ve argümanlar AYRI verilir; tek metinlik komut satırı
+        # kurulmaz. Böylece "C:\\Program Files\\..." gibi boşluklu yollar
+        # parçalanmaz — bu, Windows'ta en sık görülen sessiz başarısızlıktır.
         process.start(program, arguments)
 
     def _on_output(self):
@@ -514,6 +632,7 @@ class TrainDialog(QDialog):
         self.stop_button.setEnabled(running)
         self.setup_button.setEnabled(not running)
         self.browse_python_button.setEnabled(not running)
+        self.install_button.setEnabled(not running)
 
     def _append(self, text: str):
         self.log.moveCursor(QTextCursor.End)

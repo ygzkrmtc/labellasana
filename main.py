@@ -44,7 +44,48 @@ if not getattr(sys, "frozen", False):
 from app.main_window import MainWindow  # noqa: E402
 
 
+def install_error_handler() -> None:
+    """
+    Beklenmeyen bir hatayı KULLANICIYA gösterir.
+
+    Qt, bir sinyal işleyicisinde (buton tıklaması gibi) oluşan istisnayı
+    yakalayıp yutar: program çalışmaya devam eder, buton hiçbir şey yapmamış
+    gibi görünür. Kaynaktan çalışırken hata en azından konsola düşer, ama
+    `--windowed` derlenen .exe'de konsol yoktur — kullanıcı sessiz bir
+    arızayla baş başa kalır. Bu kanca, "tıklıyorum bir şey olmuyor" sınıfı
+    sorunları görünür kılar.
+    """
+    import traceback
+
+    from PyQt5.QtWidgets import QMessageBox
+
+    def handler(exc_type, exc_value, exc_traceback):
+        if issubclass(exc_type, KeyboardInterrupt):        # Ctrl+C normal çıkış
+            sys.__excepthook__(exc_type, exc_value, exc_traceback)
+            return
+        detail = "".join(traceback.format_exception(exc_type, exc_value,
+                                                    exc_traceback))
+        try:
+            sys.stderr.write(detail)
+        except Exception:
+            pass
+        try:
+            box = QMessageBox()
+            box.setIcon(QMessageBox.Critical)
+            box.setWindowTitle("Beklenmeyen hata")
+            box.setText("Bir işlem tamamlanamadı. Çalışmanız kaybolmadı; "
+                        "kaydetmeden önce bu mesajı bildirin.")
+            box.setInformativeText(f"{exc_type.__name__}: {exc_value}")
+            box.setDetailedText(detail)
+            box.exec_()
+        except Exception:
+            pass          # arayüz de çökmüşse en azından konsola yazdık
+
+    sys.excepthook = handler
+
+
 def main() -> int:
+    install_error_handler()
     app = QApplication(sys.argv)
     app.setApplicationName("YOLO Etiketleyici")
     app.setOrganizationName("YOLO Labeler")

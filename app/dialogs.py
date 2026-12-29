@@ -309,6 +309,91 @@ class DeleteClassDialog(QDialog):
         return {"action": self.DELETE_BOXES, "target_name": None}
 
 
+class ClassScopeDialog(QDialog):
+    """
+    "Bu sınıf değişikliği nereye uygulansın?" sorusunu net biçimde sorar.
+
+    Neden var: bir kutunun sınıfını düzeltmek ile bütün veri setindeki bir
+    etiketleme hatasını düzeltmek çok farklı iki niyettir, ama arayüzde ikisi
+    de aynı tıklamayla başlar. Kapsam sorulmazsa ya kullanıcı yüzlerce kutuyu
+    tek tek düzeltir ya da farkında olmadan tüm veri setini değiştirir.
+
+    Sayılar önceden hesaplanıp gösterilir: kullanıcı neyin değişeceğini
+    onaylamadan önce görür.
+    """
+
+    SELECTED = "selected"        # A) yalnızca seçili kutu(lar)
+    IMAGE = "image"              # B) bu resimdeki tüm eski-sınıf kutuları
+    DATASET = "dataset"          # C) klasördeki tüm .txt dosyaları
+
+    def __init__(self, parent, old_name: str, new_name: str,
+                 selected_count: int, image_count: int,
+                 dataset_files: int, dataset_boxes: int):
+        super().__init__(parent)
+        self.setWindowTitle("Sınıf değişikliğinin kapsamı")
+        self.setMinimumWidth(520)
+
+        layout = QVBoxLayout(self)
+        headline = QLabel(f"<b>{old_name}</b> &rarr; <b>{new_name}</b><br>"
+                          f"Bu değişiklik nereye uygulansın?")
+        headline.setWordWrap(True)
+        layout.addWidget(headline)
+
+        self.radio_selected = QRadioButton(
+            f"Sadece seçili kutu ({selected_count} kutu)", self)
+        self.radio_image = QRadioButton(
+            f"Bu resimdeki tüm '{old_name}' kutuları ({image_count} kutu)", self)
+        self.radio_dataset = QRadioButton(
+            f"Tüm veri setinde ({dataset_files} dosya, {dataset_boxes} kutu)",
+            self)
+
+        self.radio_selected.setChecked(True)
+        self.radio_selected.setEnabled(selected_count > 0)
+        self.radio_image.setEnabled(image_count > 0)
+        self.radio_dataset.setEnabled(dataset_files > 0)
+        if selected_count <= 0 and image_count > 0:
+            self.radio_image.setChecked(True)
+
+        for button in (self.radio_selected, self.radio_image, self.radio_dataset):
+            layout.addWidget(button)
+
+        self.warning = QLabel()
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("color: #ef6c00;")
+        layout.addWidget(self.warning)
+        self.radio_dataset.toggled.connect(self._update_warning)
+        self._update_warning(False)
+
+        note = QLabel(
+            "Sınıf listesine dokunulmaz: yalnızca kutuların sınıf numarası "
+            "değişir. classes.txt sırası ile etiket dosyalarındaki kimlikler "
+            "senkron kalır. Tüm veri seti seçilirse değişen her dosyanın "
+            "yedeği alınır (labels/.backup).")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
+                                   self)
+        buttons.button(QDialogButtonBox.Ok).setText("Uygula")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _update_warning(self, checked: bool):
+        self.warning.setText(
+            "Diskteki etiket dosyaları doğrudan değiştirilecek. Bu işlem "
+            "Ctrl+Z ile geri alınmaz; geri dönmek için yedekler kullanılır."
+            if checked else "")
+
+    def scope(self) -> str:
+        if self.radio_dataset.isChecked():
+            return self.DATASET
+        if self.radio_image.isChecked():
+            return self.IMAGE
+        return self.SELECTED
+
+
 class NoticeBar(QFrame):
     """
     Tuvalin üstünde beliren uyarı şeridi.

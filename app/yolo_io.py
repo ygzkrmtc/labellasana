@@ -337,7 +337,23 @@ def label_files(label_dir: str) -> List[str]:
     return found
 
 
-def _rewrite_class_ids(path: str, convert) -> bool:
+def count_class_usage(label_dir: str, class_id: int) -> Tuple[int, int]:
+    """
+    Bir sınıfın veri setindeki ağırlığı: (dosya sayısı, kutu sayısı).
+
+    Toplu değişiklikten ÖNCE kullanıcıya "kaç dosyaya dokunulacak" demek için;
+    geri alınamayan bir işlemi körlemesine onaylatmamak adına.
+    """
+    files = boxes = 0
+    for path in label_files(label_dir):
+        here = sum(1 for row in load_raw(path) if row[0] == class_id)
+        if here:
+            files += 1
+            boxes += here
+    return files, boxes
+
+
+def _rewrite_class_ids(path: str, convert, backup: bool = False) -> bool:
     """
     Bir etiket dosyasındaki sınıf kimliklerini `convert` ile yeniden yazar.
 
@@ -373,6 +389,8 @@ def _rewrite_class_ids(path: str, convert) -> bool:
 
     if not touched:
         return False
+    if backup:
+        backup_label(path)
     try:
         _atomic_write(path, "\n".join(out) + ("\n" if out else ""))
         return True
@@ -380,28 +398,52 @@ def _rewrite_class_ids(path: str, convert) -> bool:
         return False
 
 
-def _rewrite_all(label_dir: str, convert, include_backups: bool) -> int:
-    targets = label_files(label_dir)
+def _rewrite_all(label_dir: str, convert, include_backups: bool,
+                 backup: bool = False) -> int:
+    """
+    İki ayrı "yedek" kavramı vardır, karıştırılmamalı:
+
+    backup=True         : DEĞİŞTİRMEDEN ÖNCE her dosyanın yedeğini al.
+                          Toplu bir sınıf değişikliğinden geri dönebilmek için.
+    include_backups=True: .backup/ içindeki dosyaları DA yeniden numaralandır.
+                          Aksi hâlde eski bir yedeği geri yüklemek, artık başka
+                          bir sınıfı gösteren kimlikleri geri getirir.
+
+    İkisi birlikte kullanılır: önce taze yedek alınır, sonra hem güncel
+    dosyalar hem de eski yedekler aynı eşlemeden geçirilir.
+    """
+    changed = sum(1 for path in label_files(label_dir)
+                  if _rewrite_class_ids(path, convert, backup=backup))
     if include_backups:
-        # Yedekler de kaydırılmalı: aksi hâlde eski bir yedeği geri yüklemek,
-        # artık başka bir sınıfı gösteren kimlikleri geri getirir ve kullanıcı
-        # bunu fark etmez.
-        targets += backup_files(label_dir)
-    return sum(1 for path in targets if _rewrite_class_ids(path, convert))
+        # Yedeklerin yedeğini almak anlamsız: backup=False
+        changed += sum(1 for path in backup_files(label_dir)
+                       if _rewrite_class_ids(path, convert))
+    return changed
 
 
 def reassign_label_files(label_dir: str, old_id: int, new_id: int,
-                         include_backups: bool = True) -> int:
+                         include_backups: bool = True,
+                         backup: bool = False) -> int:
     """
     Diskteki tüm etiket dosyalarında bir sınıfın kutularını başka sınıfa taşır.
-    (Sınıf silinirken 'kutuları başka sınıfa taşı' seçeneği için.)
-    Dönüş: değiştirilen dosya sayısı.
+
+    Sınıf silinirken 'kutuları başka sınıfa taşı' seçeneği ve "tüm veri
+    setinde değiştir" kapsamı bunu kullanır. İkincisinde backup=True
+    verilir: işlem Ctrl+Z ile geri alınamadığı için tek dönüş yolu yedektir.
+
+    Dönüş: değiştirilen dosya sayısı (yedekler hariç).
     """
     if not os.path.isdir(label_dir) or old_id == new_id:
         return 0
-    return _rewrite_all(label_dir,
-                        lambda cid: new_id if cid == old_id else cid,
-                        include_backups)
+    live = sum(1 for path in label_files(label_dir)
+               if _rewrite_class_ids(
+                   path, lambda cid: new_id if cid == old_id else cid,
+                   backup=backup))
+    if include_backups:
+        for path in backup_files(label_dir):
+            _rewrite_class_ids(path,
+                               lambda cid: new_id if cid == old_id else cid)
+    return live
 
 
 def remap_label_files(label_dir: str, mapping,

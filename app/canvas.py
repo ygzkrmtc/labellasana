@@ -748,7 +748,15 @@ class Canvas(QGraphicsView):
         return moved
 
     def apply_class_mapping(self, mapping) -> int:
-        """Sınıf silindiğinde açık resimdeki kutuları günceller."""
+        """
+        Sınıf silindiğinde açık resimdeki kutuları günceller.
+
+        Gizli sınıf kümesi de AYNI eşlemeden geçirilmelidir: o küme sınıf
+        adlarını değil satır numaralarını tutar. Silme sonrası numaralar
+        kaydığı için eşleme uygulanmazsa, gizlenmiş eski bir numara başka bir
+        sınıfın üstüne düşer ve kullanıcı sebepsiz yere "çizdiğim kutu
+        görünmüyor" durumuyla karşılaşır.
+        """
         removed = 0
         for item in list(self._boxes):
             new_id = mapping.get(item.class_id, item.class_id)
@@ -758,8 +766,26 @@ class Canvas(QGraphicsView):
             elif new_id != item.class_id:
                 item.class_id = new_id
                 item.update()
+
+        remapped = set()
+        for class_id in self._hidden_classes:
+            target = mapping.get(class_id, class_id)
+            if target is not None:          # silinen sınıfın gizliliği de gider
+                remapped.add(target)
+        self.set_hidden_classes(remapped)
+
         self.notify_boxes_changed()
         return removed
+
+    def set_class_hidden(self, class_id: int, hidden: bool) -> None:
+        """Tek bir sınıfın gizliliğini ayarlar."""
+        updated = set(self._hidden_classes)
+        if hidden:
+            updated.add(int(class_id))
+        else:
+            updated.discard(int(class_id))
+        if updated != self._hidden_classes:
+            self.set_hidden_classes(updated)
 
     def orphan_boxes(self) -> List[BoxItem]:
         """Sınıfı sınıf listesinde bulunmayan kutular (olmaması gereken durum)."""

@@ -259,19 +259,77 @@ def _place_file(source: str, target: str, mode: str) -> None:
     shutil.copy2(source, target)
 
 
+# YAML akış dizisinde kendi anlamı olan karakterler. Bir sınıf adı bunlardan
+# birini taşıyorsa tırnaklanmalı, yoksa data.yaml bozuk okunur.
+_YAML_SPECIAL = set(",[]{}:#&*!|>'\"%@`")
+
+
+def yaml_scalar(name: str) -> str:
+    """Bir sınıf adını YAML'da güvenle yazılabilir hâle getirir."""
+    text = str(name)
+    needs_quote = (
+        text == ""
+        or text != text.strip()
+        or any(ch in _YAML_SPECIAL for ch in text)
+        # Sayı ya da mantıksal değer gibi görünen adlar ("0", "true")
+        # tırnaksız yazılırsa YAML onları metin değil sayı/bool olarak okur.
+        or text.lower() in {"true", "false", "yes", "no", "on", "off", "null", "~"}
+        or _looks_numeric(text))
+    if not needs_quote:
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _looks_numeric(text: str) -> bool:
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
+
+
+def yaml_path_value(root: str) -> str:
+    """
+    Kök klasörü YAML'a yazılabilir hâle getirir.
+
+    Windows yolları ileri bölü ile yazılır: ters bölü YAML'da kaçış karakteri
+    sayılabilir ve Ultralytics ileri bölüyü her platformda kabul eder.
+    Dönüşüm yalnızca gerçekten Windows yolu olduğunda yapılır; Linux'ta dosya
+    adında geçen ters bölü bozulmasın diye.
+    """
+    text = str(root)
+    windows_like = os.sep == "\\" or (len(text) > 2 and text[1] == ":"
+                                      and text[0].isalpha())
+    return text.replace("\\", "/") if windows_like else text
+
+
 def write_data_yaml(path: str, root: str, class_names: Sequence[str],
                     include_test: bool = True) -> None:
-    """Ultralytics'in okuduğu data.yaml (elle yazılır, PyYAML bağımlılığı yok)."""
+    """
+    Ultralytics'in okuduğu data.yaml (elle yazılır, PyYAML bağımlılığı yok).
+
+    `names` YOLO'nun klasik liste biçiminde yazılır: names: [aku, kapak]
+    Listedeki SIRA sınıf kimliğidir — yani classes.txt'teki satır sırası ile
+    .txt dosyalarındaki <class_id> ile birebir aynıdır. Bu üçlü senkron
+    bozulursa model yanlış sınıfı öğrenir ve bu, eğitim bitene kadar fark
+    edilmez.
+    """
+    names = [yaml_scalar(name) for name in class_names]
     lines = [
         "# YOLOv8 veri seti tanımı - Etiketleme Aracı tarafından üretildi",
-        f"path: {root.replace(os.sep, '/')}",
+        f"path: {yaml_path_value(root)}",
         "train: images/train",
         "val: images/val",
     ]
     if include_test:
         lines.append("test: images/test")
-    lines += ["", f"nc: {len(class_names)}", "names:"]
-    for index, name in enumerate(class_names):
-        lines.append(f"  {index}: {name}")
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("\n".join(lines) + "\n")
+
+    if class_names:
+        legend = ("# Sınıf kimlikleri listedeki sıradır: "
+                  + ", ".join(f"{i}={n}" for i, n in enumerate(class_names)))
+    else:
+        legend = "# (henüz tanımlı sınıf yok)"
+
+    lines += ["", f"nc: {len(class_names)}",
+              "names: [" + ", ".join(names) + "]", "", legend]
+    yolo_io._atomic_write(path, "\n".join(lines) + "\n")

@@ -21,10 +21,11 @@ yolo_labeler/
 │   ├── canvas.py              # tuval, kutu öğesi, zoom/pan, büyüteç
 │   ├── dialogs.py             # sınıf/kısayol/uyarı bileşenleri
 │   ├── dataset_dialogs.py     # dışa aktarma sihirbazı, istatistik paneli
+│   ├── label_index.py         # resim -> sınıf indeksi               (Qt'siz)
 │   ├── audit_dialog.py        # kalite denetimi paneli
 │   ├── ai_dialogs.py          # tahmin ayarları
 │   └── main_window.py         # menüler, paneller, iş akışları
-└── tests/                     # 157 test (107 mantık + 50 arayüz)
+└── tests/                     # 358 test (mantık + arayüz, hepsi otomatik)
 ```
 
 ## Kurulum
@@ -83,7 +84,7 @@ python -m tests.run_all
 ```
 
 Arayüz testleri Qt'nin `offscreen` sürücüsüyle çalışır; ekran gerekmez, pencere
-açılmaz. Beklenen çıktı: **157 test, 0 hata**.
+açılmaz. Beklenen çıktı: **358 test, 0 hata**.
 
 Testler özellikle şunları kilitler: sınıf silindiğinde sahipsiz kutu kalmaması,
 silinen sınıfın geri gelmemesi, kaydet/oku turunda koordinatların korunması,
@@ -150,6 +151,28 @@ YOLO'da bu "arka plan örneği olarak gözden geçirildi" demektir.
 program, diskteki tüm etiket dosyalarını otomatik olarak yeniden numaralandırır;
 veri seti hiçbir adımda tutarsız kalmaz.
 
+### Bir kutunun sınıfını değiştirme — üç kapsam
+
+Kutuya çift tıklayın. Değişecek kutu sayısı birden fazlaysa kapsam sorulur:
+
+| Kapsam | Etkisi |
+|---|---|
+| **Sadece seçili kutu** | Yalnızca o kutu. Tek bir yanlış etiketi düzeltmek için. |
+| **Bu resimdeki hepsi** | Açık resimdeki aynı sınıftan tüm kutular. |
+| **Tüm veri setinde** | Klasördeki her `.txt` taranır, eski kimlik yenisiyle değişir. |
+
+Kapsam sorusu yalnızca gerçekten seçenek varken çıkar. Tüm veri seti
+seçildiğinde değişen her dosyanın yedeği `labels/.backup/` altına alınır; bu
+işlem `Ctrl+Z` ile geri alınmaz, geri dönüş yedeklerledir.
+
+### Sınıfı listede görmek
+
+Sağdaki listeden bir sınıf seçtiğinizde, soldaki resim listesinde o sınıftan
+kutu içeren resimlerin yanında sınıfın renginde bir nokta belirir.
+`Sadece seçili sınıf` kutucuğu aynı bilgiyi filtreye çevirir. `resim → sınıflar`
+indeksi klasör açılırken bir kez kurulur; sınıf tıklamaları tamamen bellekten
+okunur, disk görülmez.
+
 ## Veri setini eğitime hazırlama
 
 `Araçlar → Veri Setini Dışa Aktar` (`Ctrl+E`):
@@ -201,9 +224,13 @@ Sonraki seferlerde **Yapay Zekâ → Modeller** menüsünden istediğiniz sürü
 
 ## Hazır bir modeli elle yükleme
 
-1. `yolo export model=best.pt format=onnx`
-2. `Yapay Zekâ → ONNX Modeli Yükle`
-3. `Ctrl+R` → kapsam ve güven eşiği seçin.
+1. `Yapay Zekâ → Model Yükle (.onnx / .pt)`
+2. `Ctrl+R` → kapsam ve güven eşiği seçin.
+
+`.onnx` her zaman doğrudan çalışır. `.pt` seçerseniz uygulama bir kez ONNX'e
+çevirir (ultralytics'in kurulu olduğu ortamda, alt süreç olarak) ve sonucu
+dosyanın yanına yazar; ikinci açılışta dönüştürme tekrarlanmaz. Modeli proje
+kütüphanesine almak için `Yapay Zekâ → Modeli Kütüphaneye Ekle`.
 
 **Açık resimde** sonuçlar kesik çizgili **öneri** olarak görünür; `Enter` ile
 kabul, `Esc` ile silinir — onaylanmadan diske yazılmaz. **Toplu tahminde**

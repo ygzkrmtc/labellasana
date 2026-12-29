@@ -111,6 +111,37 @@ class FakeDeleteDialog:
                 "target_name": FakeDeleteDialog.next_target}
 
 
+class FakeScopeDialog:
+    """
+    ClassScopeDialog yerine: önceden belirlenmiş kapsamı döndürür.
+
+    Ayrıca diyaloğa geçirilen sayıları saklar; testler "kullanıcıya doğru
+    sayı gösterildi mi" sorusunu da doğrulayabilsin diye.
+    """
+
+    Accepted = QDialog.Accepted if HAS_QT else 1
+    SELECTED = "selected"
+    IMAGE = "image"
+    DATASET = "dataset"
+
+    next_scope = "selected"
+    next_result = None
+    last_args = None
+    shown = 0
+
+    def __init__(self, *args, **kwargs):
+        FakeScopeDialog.last_args = args
+        FakeScopeDialog.shown += 1
+
+    def exec_(self):
+        return (FakeScopeDialog.next_result
+                if FakeScopeDialog.next_result is not None
+                else FakeScopeDialog.Accepted)
+
+    def scope(self):
+        return FakeScopeDialog.next_scope
+
+
 class _FakeClassDialog:
     """ClassDialog yerine: verilen adı ve rengi döndürür."""
 
@@ -162,24 +193,33 @@ class GuiTestCase(unittest.TestCase):
             "settings": mw.QSettings,
             "picker": mw.LabelPickerDialog,
             "delete": mw.DeleteClassDialog,
+            "scope": mw.ClassScopeDialog,
             "question": QMessageBox.question,
             "information": QMessageBox.information,
             "warning": QMessageBox.warning,
             "critical": QMessageBox.critical,
+            "about": QMessageBox.about,
         }
         mw.QSettings = FakeSettings
         mw.LabelPickerDialog = FakePicker
         mw.DeleteClassDialog = FakeDeleteDialog
+        mw.ClassScopeDialog = FakeScopeDialog
         QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
         QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.Ok)
         QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.Ok)
         QMessageBox.critical = staticmethod(lambda *a, **k: QMessageBox.Ok)
+        # about() de modaldir: sahtelenmezse test paketini kilitler
+        QMessageBox.about = staticmethod(lambda *a, **k: None)
 
         FakePicker.next_result = None
         FakePicker.next_name = "aku"
         FakeDeleteDialog.next_result = None
         FakeDeleteDialog.next_action = FakeDeleteDialog.DELETE_BOXES
         FakeDeleteDialog.next_target = None
+        FakeScopeDialog.next_result = None
+        FakeScopeDialog.next_scope = FakeScopeDialog.SELECTED
+        FakeScopeDialog.last_args = None
+        FakeScopeDialog.shown = 0
 
         self.window = mw.MainWindow()
         self.window.resize(900, 600)
@@ -194,10 +234,12 @@ class GuiTestCase(unittest.TestCase):
         mw.QSettings = self._saved["settings"]
         mw.LabelPickerDialog = self._saved["picker"]
         mw.DeleteClassDialog = self._saved["delete"]
+        mw.ClassScopeDialog = self._saved["scope"]
         QMessageBox.question = self._saved["question"]
         QMessageBox.information = self._saved["information"]
         QMessageBox.warning = self._saved["warning"]
         QMessageBox.critical = self._saved["critical"]
+        QMessageBox.about = self._saved["about"]
         shutil.rmtree(self.dir, ignore_errors=True)
 
     # ------------------------------------------------------------ yardımcılar
@@ -1123,6 +1165,458 @@ class TestProposalsAreUndoable(GuiTestCase):
         canvas.undo()
         self.assertEqual(len(canvas.proposals()), 2,
                          "silinen öneriler Ctrl+Z ile geri gelmeli")
+
+
+class TestClassChangeScope(GuiTestCase):
+    """
+    Sınıf değiştirmenin üç kapsamı.
+
+    Kilitlenen davranış: kullanıcı bir kutunun sınıfını düzeltirken TÜM veri
+    setinin sessizce değişmesi mümkün olmamalı; tersine, tüm veri setini
+    düzeltmek istediğinde de tek tek dolaşmak zorunda kalmamalı.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")
+        self.add_class("kapak")
+        # img0: iki 'aku' + bir 'kapak'
+        self.window._select_row(0)
+        self.add_box(10, 10, 40, 40, 0)
+        self.add_box(50, 50, 80, 80, 0)
+        self.add_box(90, 90, 120, 120, 1)
+        self.window.save_current(silent=True)
+        # img1: bir 'aku'
+        self.window._select_row(1)
+        self.add_box(10, 10, 40, 40, 0)
+        self.window.save_current(silent=True)
+        self.window._select_row(0)
+
+    def ids_in(self, name):
+        path = os.path.join(self.labels, name)
+        return [row[0] for row in yolo_io.load_raw(path)]
+
+    def test_selected_scope_changes_only_that_box(self):
+        FakeScopeDialog.next_scope = FakeScopeDialog.SELECTED
+        box = self.window.canvas.boxes()[0]
+        box.setSelected(True)
+        self.window._apply_class_change(box, 1)
+        self.window.save_current(silent=True)
+        self.assertEqual(self.ids_in("img0.txt"), [1, 0, 1])
+        self.assertEqual(self.ids_in("img1.txt"), [0], "diğer resim değişmemeli")
+
+    def test_image_scope_changes_all_matching_boxes_here(self):
+        FakeScopeDialog.next_scope = FakeScopeDialog.IMAGE
+        self.window._apply_class_change(self.window.canvas.boxes()[0], 1)
+        self.window.save_current(silent=True)
+        self.assertEqual(self.ids_in("img0.txt"), [1, 1, 1])
+        self.assertEqual(self.ids_in("img1.txt"), [0], "diğer resim değişmemeli")
+
+    def test_dataset_scope_changes_every_file(self):
+        FakeScopeDialog.next_scope = FakeScopeDialog.DATASET
+        self.window._apply_class_change(self.window.canvas.boxes()[0], 1)
+        self.assertEqual(self.ids_in("img0.txt"), [1, 1, 1])
+        self.assertEqual(self.ids_in("img1.txt"), [1])
+
+    def test_dataset_scope_writes_backups(self):
+        FakeScopeDialog.next_scope = FakeScopeDialog.DATASET
+        self.window._apply_class_change(self.window.canvas.boxes()[0], 1)
+        backups = yolo_io.list_backups(os.path.join(self.labels, "img1.txt"))
+        self.assertTrue(backups, "toplu değişiklikte yedek alınmalı")
+
+    def test_dataset_scope_keeps_canvas_and_disk_in_sync(self):
+        FakeScopeDialog.next_scope = FakeScopeDialog.DATASET
+        self.window._apply_class_change(self.window.canvas.boxes()[0], 1)
+        # Tuvaldeki kutular da değişmeli; yoksa bir sonraki kayıt diski bozar
+        self.assertTrue(all(box.class_id == 1
+                            for box in self.window.canvas.boxes()))
+        self.window.save_current(silent=True)
+        self.assertEqual(self.ids_in("img0.txt"), [1, 1, 1])
+
+    def test_dataset_scope_clears_undo_stack(self):
+        # Geri alma eski sınıfları geri getirirse tuval ile disk ayrışır
+        FakeScopeDialog.next_scope = FakeScopeDialog.DATASET
+        self.window._apply_class_change(self.window.canvas.boxes()[0], 1)
+        self.window.undo()
+        self.assertTrue(all(box.class_id == 1
+                            for box in self.window.canvas.boxes()))
+
+    def test_cancel_changes_nothing(self):
+        FakeScopeDialog.next_result = QDialog.Rejected
+        self.window._apply_class_change(self.window.canvas.boxes()[0], 1)
+        self.window.save_current(silent=True)
+        self.assertEqual(self.ids_in("img0.txt"), [0, 0, 1])
+
+    def test_no_dialog_when_there_is_nothing_to_choose(self):
+        """Tek kutuluk basit düzeltme fazladan tıklama istememeli."""
+        self.window._select_row(2)          # etiketi olmayan resim
+        box = self.add_box(10, 10, 30, 30, 1)
+        box.setSelected(True)
+        FakeScopeDialog.shown = 0
+        self.window._apply_class_change(box, 0)
+        self.assertEqual(FakeScopeDialog.shown, 0)
+        self.assertEqual(box.class_id, 0)
+
+    def test_dialog_receives_real_counts(self):
+        FakeScopeDialog.next_scope = FakeScopeDialog.SELECTED
+        box = self.window.canvas.boxes()[0]
+        box.setSelected(True)
+        self.window._apply_class_change(box, 1)
+        # (parent, eski_ad, yeni_ad, secili, resimdeki, dosya, kutu)
+        args = FakeScopeDialog.last_args
+        self.assertIsNotNone(args)
+        self.assertEqual(args[1], "aku")
+        self.assertEqual(args[2], "kapak")
+        self.assertEqual(args[4], 2)        # img0'da iki 'aku'
+        self.assertEqual(args[5], 2)        # iki dosyada 'aku' var
+        self.assertEqual(args[6], 3)        # toplam üç 'aku' kutusu
+
+    def test_class_ids_never_exceed_class_list(self):
+        FakeScopeDialog.next_scope = FakeScopeDialog.DATASET
+        self.window._apply_class_change(self.window.canvas.boxes()[0], 1)
+        limit = len(self.window.classes)
+        for path in yolo_io.label_files(self.labels):
+            for row in yolo_io.load_raw(path):
+                self.assertLess(row[0], limit)
+
+
+class TestClassMarksInImageList(GuiTestCase):
+    """
+    Sağdaki sınıfa tıklayınca soldaki listede o sınıfı içeren resimlerin
+    yanında renk işareti çıkar.
+
+    Kilitlenen iki şey: işaretin DOĞRU olması (indeks ile disk aynı şeyi
+    söylemeli) ve işaretlerin DİSKE GİTMEDEN tazelenmesi — yoksa uzun
+    listelerde her sınıf tıklaması binlerce dosya okuması demek olur.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")        # 0
+        self.add_class("kapak")      # 1
+        # img0: aku + kapak · img1: sadece kapak · img2: etiketsiz
+        self.window._select_row(0)
+        self.add_box(10, 10, 40, 40, 0)
+        self.add_box(50, 50, 80, 80, 1)
+        self.window.save_current(silent=True)
+        self.window._select_row(1)
+        self.add_box(10, 10, 40, 40, 1)
+        self.window.save_current(silent=True)
+        self.window._select_row(0)
+
+    def marked_rows(self):
+        return [row for row, mark in enumerate(self.window._row_marks) if mark >= 0]
+
+    def test_index_built_on_folder_open(self):
+        self.assertEqual(len(self.window.label_index), len(self.window.images))
+        self.assertTrue(self.window.label_index.contains(self.images[0], 0))
+        self.assertFalse(self.window.label_index.contains(self.images[1], 0))
+
+    def test_marks_follow_selected_class(self):
+        self.window.class_list.setCurrentRow(0)          # aku
+        self.assertEqual(self.marked_rows(), [0])
+        self.window.class_list.setCurrentRow(1)          # kapak
+        self.assertEqual(self.marked_rows(), [0, 1])
+
+    def test_mark_icon_is_shared_not_rebuilt_per_row(self):
+        # Satır başına ayrı QPixmap üretmek uzun listelerde asıl yavaşlatan şey
+        self.window.class_list.setCurrentRow(1)
+        first = self.window.image_list.item(0).icon().cacheKey()
+        second = self.window.image_list.item(1).icon().cacheKey()
+        self.assertEqual(first, second)
+        self.assertLessEqual(len(self.window._dot_icons),
+                             len(self.window.classes))
+
+    def test_switching_classes_does_not_read_disk(self):
+        from app import yolo_io as io
+        self.window.class_list.setCurrentRow(0)
+        original = io.load_raw
+
+        def explode(*args, **kwargs):
+            raise AssertionError("sinif degistirirken disk okundu")
+
+        io.load_raw = explode
+        try:
+            self.window._refresh_class_marks()
+            self.window.class_list.setCurrentRow(1)
+            self.window._refresh_class_marks()
+        finally:
+            io.load_raw = original
+        self.assertEqual(self.marked_rows(), [0, 1])
+
+    def test_marks_update_after_saving_a_new_box(self):
+        self.window.class_list.setCurrentRow(0)
+        self.assertEqual(self.marked_rows(), [0])
+        self.window._select_row(2)
+        self.add_box(20, 20, 60, 60, 0)
+        self.window.save_current(silent=True)
+        self.assertIn(2, self.marked_rows())
+
+    def test_marks_disappear_when_boxes_removed(self):
+        self.window.class_list.setCurrentRow(0)
+        self.window._select_row(0)
+        for box in list(self.window.canvas.boxes()):
+            self.window.canvas.remove_box(box)
+        self.window.save_current(silent=True)
+        self.assertNotIn(0, self.marked_rows())
+
+    def test_marks_survive_class_deletion_renumbering(self):
+        # 0 silinince 'kapak' 1 -> 0 olur; indeks de kaymalı
+        self.window.class_list.setCurrentRow(0)
+        FakeDeleteDialog.next_action = FakeDeleteDialog.DELETE_BOXES
+        self.window.delete_class()
+        self.assertEqual(self.window.classes.name_of(0), "kapak")
+        self.window.class_list.setCurrentRow(0)
+        self.assertEqual(self.marked_rows(), [0, 1])
+        from app.label_index import LabelIndex
+        fresh = LabelIndex()
+        fresh.build(self.window.images, self.window.label_dir)
+        for path in self.window.images:
+            self.assertEqual(self.window.label_index.classes_for(path),
+                             fresh.classes_for(path))
+
+    def test_marks_survive_dataset_wide_class_change(self):
+        # Kapsam sorusu ancak seçenek varken çıkar: ikinci resme de bir 'aku'
+        self.window._select_row(1)
+        self.add_box(90, 90, 120, 120, 0)
+        self.window.save_current(silent=True)
+        self.window._select_row(0)
+
+        FakeScopeDialog.next_scope = FakeScopeDialog.DATASET
+        FakeScopeDialog.shown = 0
+        box = [b for b in self.window.canvas.boxes() if b.class_id == 0][0]
+        self.window._apply_class_change(box, 1)
+        self.assertEqual(FakeScopeDialog.shown, 1,
+                         "iki resimde 'aku' varken kapsam sorulmalıydı")
+
+        self.window.class_list.setCurrentRow(1)
+        self.assertEqual(self.marked_rows(), [0, 1])
+        self.window.class_list.setCurrentRow(0)
+        self.assertEqual(self.marked_rows(), [])
+
+
+class TestCurrentClassFilter(GuiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")
+        self.add_class("kapak")
+        self.window._select_row(0)
+        self.add_box(10, 10, 40, 40, 0)
+        self.window.save_current(silent=True)
+        self.window._select_row(1)
+        self.add_box(10, 10, 40, 40, 1)
+        self.window.save_current(silent=True)
+
+    def visible(self):
+        return self.window._visible_rows()
+
+    def test_filter_hides_images_without_the_class(self):
+        self.window._select_row(2)               # açık resim gizlenmemeli diye
+        self.window.class_list.setCurrentRow(0)  # aku
+        self.window.only_current_class.setChecked(True)
+        visible = self.visible()
+        self.assertIn(0, visible)                # aku burada var
+        self.assertNotIn(1, visible)             # burada yok
+
+    def test_current_image_is_never_hidden(self):
+        self.window._select_row(1)
+        self.window.class_list.setCurrentRow(0)  # img1'de olmayan sınıf
+        self.window.only_current_class.setChecked(True)
+        self.assertIn(1, self.visible())
+
+    def test_filter_follows_class_selection(self):
+        self.window._select_row(2)
+        self.window.only_current_class.setChecked(True)
+        self.window.class_list.setCurrentRow(0)
+        self.assertIn(0, self.visible())
+        self.window.class_list.setCurrentRow(1)
+        self.assertIn(1, self.visible())
+        self.assertNotIn(0, self.visible())
+
+    def test_unchecking_restores_all_rows(self):
+        self.window._select_row(2)
+        self.window.class_list.setCurrentRow(0)
+        self.window.only_current_class.setChecked(True)
+        self.window.only_current_class.setChecked(False)
+        self.assertEqual(len(self.visible()), len(self.window.images))
+
+    def test_go_to_image_clears_filters(self):
+        self.window._select_row(2)
+        self.window.class_list.setCurrentRow(0)
+        self.window.only_current_class.setChecked(True)
+        self.window.go_to_image(self.images[1])
+        self.assertFalse(self.window.only_current_class.isChecked())
+        self.assertEqual(self.window.current_index, 1)
+
+
+class TestHiddenClassNumbering(GuiTestCase):
+    """
+    Bildirilen hata: sınıflar silinip yenileri eklendikten sonra çizilen
+    kutular görünmüyordu.
+
+    Sebep: 'gizli sınıflar' kümesi sınıf ADLARINI değil SATIR NUMARALARINI
+    tutuyor. Silme sonrası numaralar kayınca, gizlenmiş eski bir numara başka
+    bir sınıfın üstüne düşüyor ve o sınıf sebepsiz yere gizli hâle geliyordu.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")        # 0
+        self.add_class("kapak")      # 1
+        self.add_class("govde")      # 2
+
+    def hide(self, class_id):
+        self.window.canvas.set_class_hidden(class_id, True)
+        self.window._update_class_list()
+
+    def test_hidden_set_follows_renumbering(self):
+        self.hide(2)                                   # 'govde' gizlendi
+        self.window.class_list.setCurrentRow(0)        # 'aku' siliniyor
+        FakeDeleteDialog.next_action = FakeDeleteDialog.DELETE_BOXES
+        self.window.delete_class()
+        # govde 2 -> 1 kaydı; gizlilik de onunla birlikte kaymalı
+        self.assertEqual(self.window.classes.name_of(1), "govde")
+        self.assertEqual(self.window.canvas.hidden_classes(), {1})
+
+    def test_deleted_class_does_not_leave_its_hiding_behind(self):
+        self.hide(0)
+        self.window.class_list.setCurrentRow(0)
+        FakeDeleteDialog.next_action = FakeDeleteDialog.DELETE_BOXES
+        self.window.delete_class()
+        self.assertEqual(self.window.classes.name_of(0), "kapak")
+        self.assertNotIn(0, self.window.canvas.hidden_classes())
+
+    def test_new_class_is_never_born_hidden(self):
+        self.hide(2)
+        self.window.class_list.setCurrentRow(2)
+        FakeDeleteDialog.next_action = FakeDeleteDialog.DELETE_BOXES
+        self.window.delete_class()                     # 2 silindi
+        mw.ClassDialog = _FakeClassDialog
+        _FakeClassDialog.next_name = "yeni"
+        _FakeClassDialog.next_color = "#00ffcc"
+        try:
+            self.window.add_class()                    # yeniden 2 numarasına geldi
+        finally:
+            mw.ClassDialog = _REAL_CLASS_DIALOG
+        self.assertEqual(self.window.classes.name_of(2), "yeni")
+        self.assertNotIn(2, self.window.canvas.hidden_classes())
+
+    def test_new_box_of_new_class_is_visible(self):
+        """Hatanın kullanıcı tarafından görülen hâli: çizim görünmeli."""
+        self.hide(2)
+        self.window.class_list.setCurrentRow(2)
+        FakeDeleteDialog.next_action = FakeDeleteDialog.DELETE_BOXES
+        self.window.delete_class()
+        mw.ClassDialog = _FakeClassDialog
+        _FakeClassDialog.next_name = "yeni"
+        try:
+            self.window.add_class()
+        finally:
+            mw.ClassDialog = _REAL_CLASS_DIALOG
+        box = self.add_box(10, 10, 60, 60, 2)
+        self.assertFalse(self.window.canvas.is_box_hidden(box))
+        self.assertTrue(box.isVisible())
+
+    def test_opening_a_folder_clears_hiding(self):
+        self.hide(1)
+        self.assertTrue(self.window.canvas.hidden_classes())
+        self.window.load_folder(self.dir)
+        self.assertEqual(self.window.canvas.hidden_classes(), set())
+
+    def test_hidden_class_is_labelled_in_the_list(self):
+        # İşaretsiz kutucuk koyu temada gözden kaçıyor; durum metinde de yazmalı
+        self.hide(1)
+        self.assertIn("gizli", self.window.class_list.item(1).text())
+        self.assertNotIn("gizli", self.window.class_list.item(0).text())
+
+    def test_unhiding_through_the_checkbox_restores_boxes(self):
+        box = self.add_box(10, 10, 60, 60, 1)
+        self.hide(1)
+        self.assertTrue(self.window.canvas.is_box_hidden(box))
+        self.window.class_list.item(1).setCheckState(Qt.Checked)
+        self.assertFalse(self.window.canvas.is_box_hidden(box))
+
+
+class TestThemeAndVersion(GuiTestCase):
+    def test_both_themes_produce_a_stylesheet(self):
+        from app import theme
+        for mode in (theme.DARK, theme.LIGHT):
+            sheet = theme.stylesheet(mode)
+            self.assertIn("QPushButton", sheet)
+            self.assertIn("border-radius", sheet)
+            self.assertNotIn("{c[", sheet, "biçimlendirme yer tutucusu kalmış")
+
+    def test_checkbox_indicators_are_visible(self):
+        # İşaretsiz kutucuk görünmezse "sınıf gizli" durumu fark edilmiyor
+        from app import theme
+        for mode in (theme.DARK, theme.LIGHT):
+            sheet = theme.stylesheet(mode)
+            self.assertIn("QCheckBox::indicator", sheet)
+            self.assertIn("QListWidget::indicator", sheet)
+            self.assertIn("::indicator:checked", sheet)
+
+    def test_unknown_mode_falls_back_instead_of_crashing(self):
+        from app import theme
+        self.assertEqual(theme.tokens("olmayan-tema"), theme.tokens(theme.DARK))
+
+    def test_palette_has_readable_disabled_text(self):
+        from app import theme
+        from PyQt5.QtGui import QPalette
+        for mode in (theme.DARK, theme.LIGHT):
+            palette = theme.build_palette(mode)
+            normal = palette.color(QPalette.Active, QPalette.WindowText)
+            disabled = palette.color(QPalette.Disabled, QPalette.WindowText)
+            self.assertNotEqual(normal.name(), disabled.name())
+
+    def test_version_is_reported(self):
+        from app import __version__
+        self.assertTrue(__version__)
+        self.window.show_about()        # patlamamalı
+
+
+class TestModelFormats(GuiTestCase):
+    """Model yükleme yollarının davranışı (gerçek model dosyası olmadan)."""
+
+    def test_import_requires_open_folder(self):
+        self.window.import_model()
+        self.assertIsNone(self.window.image_dir)
+
+    def test_library_lists_imported_weights(self):
+        self.open_folder()
+        source = os.path.join(self.dir, "disarida.pt")
+        with open(source, "wb") as handle:
+            handle.write(b"sahte")
+        target = self.window.model_library().import_model(source)
+        self.assertIn(os.path.abspath(target),
+                      [os.path.abspath(p)
+                       for p in self.window.model_library().list_models()])
+
+    def test_pt_without_ultralytics_reports_instead_of_crashing(self):
+        from app import inference, training
+        if inference.has_ultralytics():
+            self.skipTest("bu ortamda ultralytics kurulu")
+        if training.discover_training_python("")[0]:
+            self.skipTest("sistemde ultralytics'li bir ortam var")
+        self.open_folder()
+        weights = os.path.join(self.dir, "best.pt")
+        with open(weights, "wb") as handle:
+            handle.write(b"sahte")
+        self.assertFalse(self.window._load_model_path(weights, silent=True))
+        self.assertIsNone(self.window._detector)
+
+    def test_existing_sibling_onnx_is_reused(self):
+        """Aynı .pt ikinci kez yüklenince yeniden dönüştürülmemeli."""
+        self.open_folder()
+        weights = os.path.join(self.dir, "best.pt")
+        onnx = os.path.join(self.dir, "best.onnx")
+        for path in (weights, onnx):
+            with open(path, "wb") as handle:
+                handle.write(b"sahte")
+        self.assertEqual(self.window._ensure_onnx(weights, silent=True), onnx)
 
 
 if __name__ == "__main__":

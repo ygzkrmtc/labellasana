@@ -27,6 +27,8 @@ sys.path.insert(0, ROOT)
 MODULES = [
     "tests.test_yolo_io",
     "tests.test_regressions",
+    "tests.test_env_discovery",
+    "tests.test_label_index",
     "tests.test_dataset",
     "tests.test_imaging",
     "tests.test_inference",

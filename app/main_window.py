@@ -5,7 +5,7 @@ import time
 from typing import Dict, List, Optional, Set
 
 from PyQt5.QtCore import QPointF, QRectF, QSettings, QSize, Qt
-from PyQt5.QtGui import QColor, QImage, QImageReader, QKeySequence
+from PyQt5.QtGui import QColor, QIcon, QImage, QImageReader, QKeySequence
 from PyQt5.QtWidgets import (QAbstractItemView, QAction, QActionGroup,
                              QApplication, QCheckBox, QFileDialog, QHBoxLayout,
                              QInputDialog, QLabel, QListWidget, QListWidgetItem,
@@ -13,15 +13,17 @@ from PyQt5.QtWidgets import (QAbstractItemView, QAction, QActionGroup,
                              QPushButton, QShortcut, QSplitter, QVBoxLayout,
                              QWidget)
 
-from . import (audit, converters, dataset, imaging, inference, project, review,
-               theme, training, yolo_io)
+from . import (audit, converters, dataset, imaging, inference, label_index,
+               project, review, theme, training, yolo_io)
+from . import __version__
 from .ai_dialogs import PredictDialog
 from .train_dialog import TrainDialog
 from .audit_dialog import AuditDialog
 from .canvas import Canvas, Mode, qimage_to_array
 from .dataset_dialogs import ExportDialog, StatsDialog
-from .dialogs import (ClassDialog, DeleteClassDialog, EnhancementBar,
-                      LabelPickerDialog, NoticeBar, ShortcutsDialog, color_icon)
+from .dialogs import (ClassDialog, ClassScopeDialog, DeleteClassDialog,
+                      EnhancementBar, LabelPickerDialog, NoticeBar,
+                      ShortcutsDialog, color_icon)
 from .models import ClassManager, color_for_index
 
 APP_TITLE = "YOLOv8 Etiketleme Aracı"
@@ -45,6 +47,16 @@ class MainWindow(QMainWindow):
         self._clipboard: List[tuple] = []
         self._clipboard_size = (0, 0)
         self._pending_review: Set[str] = set()
+        # Resim -> içerdiği sınıflar. Liste işaretleri buradan okunur; disk
+        # yalnızca klasör açılırken ve kaydederken görülür.
+        self.label_index = label_index.LabelIndex()
+        # Sınıf başına TEK ikon: her satır için ayrı QPixmap üretmek 5000
+        # resimlik bir klasörde hem yavaş hem gereksiz bellek demek olurdu.
+        self._dot_icons: Dict[str, QIcon] = {}
+        # Satırda şu an hangi sınıfın işareti duruyor (-1 = işaret yok).
+        # Sadece değişen satırlara dokunmak için: sınıflar arasında hızlı
+        # gezinmek böylece neredeyse bedava olur.
+        self._row_marks: List[int] = []
         self._session_start = time.time()
         self._session_boxes = 0
         self._detector = None
@@ -176,6 +188,16 @@ class MainWindow(QMainWindow):
         self.only_unlabeled = QCheckBox("Sadece etiketlenmemişler", self.left_panel)
         self.only_unlabeled.stateChanged.connect(lambda _: self._apply_image_filter())
         layout.addWidget(self.only_unlabeled)
+
+        # Etiket bilinçli olarak kısa: uzun bir metin sol panelin en küçük
+        # genişliğini büyütür ve dar ekranlarda sağ paneli dışarı iter.
+        self.only_current_class = QCheckBox("Sadece seçili sınıf", self.left_panel)
+        self.only_current_class.setToolTip(
+            "Sağdaki listede seçili sınıftan en az bir kutu taşıyan resimleri "
+            "gösterir. Bir sınıfın tüm örneklerini gözden geçirirken işe yarar.")
+        self.only_current_class.stateChanged.connect(
+            lambda _: self._apply_image_filter())
+        layout.addWidget(self.only_current_class)
 
         self.image_list = QListWidget(self.left_panel)
         self.image_list.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -394,7 +416,10 @@ class MainWindow(QMainWindow):
 
         # ------------------------------------------------ Yapay Zekâ
         ai_menu = menubar.addMenu("&Yapay Zekâ")
-        self.act_load_model = self._action("ONNX Modeli Yükle...", None, self.load_model)
+        self.act_load_model = self._action("Model Yükle (.onnx / .pt)...", None,
+                                           self.load_model)
+        self.act_import_model = self._action("Modeli Kütüphaneye Ekle...", None,
+                                             self.import_model)
         self.act_predict = self._action("Tahmin Et...", "Ctrl+R", self.predict)
         self.act_accept_proposals = self._action("Önerileri Kabul Et", None,
                                                  self.accept_proposals)
@@ -408,7 +433,8 @@ class MainWindow(QMainWindow):
         self.models_menu = ai_menu.addMenu("Modeller")
         self.models_menu.aboutToShow.connect(self._rebuild_models_menu)
         ai_menu.addSeparator()
-        for action in (self.act_load_model, self.act_predict):
+        for action in (self.act_load_model, self.act_import_model,
+                       self.act_predict):
             ai_menu.addAction(action)
         ai_menu.addSeparator()
         ai_menu.addAction(self.act_accept_proposals)
@@ -522,10 +548,16 @@ class MainWindow(QMainWindow):
         self.images = valid
         self.current_index = -1
         self.canvas.clear_all()
+        # Gizleme sınıf NUMARASINA bağlıdır; yeni klasörde numaralar başka
+        # sınıflara denk gelir. Temiz başlamak tek doğru davranış.
+        self.canvas.set_hidden_classes(set())
         self.notice.hide_notice()
 
         self._load_classes_from_disk()
         self._reload_review_queue()
+        # Sınıf indeksi tek seferde burada kurulur; sonrasında yalnızca
+        # değişen resimler için güncellenir.
+        self.label_index.build(self.images, self.label_dir)
         self._populate_image_list()
 
         message = f"{len(valid)} resim yüklendi."
@@ -550,6 +582,7 @@ class MainWindow(QMainWindow):
         self.label_dir = folder
         self._load_classes_from_disk()
         self._reload_review_queue()
+        self._rebuild_label_index()
         self._refresh_image_list_marks()
         if self.current_index >= 0:
             self._load_image_at(self.current_index, force=True)
@@ -559,6 +592,7 @@ class MainWindow(QMainWindow):
     def _populate_image_list(self):
         self._loading = True
         self.image_list.clear()
+        self._row_marks = []
         for path in self.images:
             item = QListWidgetItem(os.path.basename(path))
             item.setToolTip(path)
@@ -598,20 +632,110 @@ class MainWindow(QMainWindow):
         if pending:
             text += f"  ·  {pending} onay bekliyor"
         self.image_count_label.setText(text)
+        self._refresh_class_marks()
         self._apply_image_filter()
+
+    def _rebuild_label_index(self):
+        """
+        İndeksi diskten baştan kurar.
+
+        Yalnızca etiketlerin TOPLU olarak değiştiği yerlerde çağrılır (içe
+        aktarma, toplu tahmin, etiket klasörü değiştirme). Tek resimlik
+        değişikliklerde `set_for` kullanılır; tam tarama her kayıtta
+        tekrarlanırsa kazandığımız her şeyi geri veririz.
+        """
+        if self.images and self.label_dir:
+            self.label_index.build(self.images, self.label_dir)
+        else:
+            self.label_index.clear()
+
+    # ------------------------------------------------------ sınıf renk işaretleri
+    def _active_class_id(self) -> int:
+        """Sağ panelde seçili sınıf; hiçbiri yoksa -1."""
+        if not len(self.classes):
+            return -1
+        row = self.class_list.currentRow()
+        if row < 0:
+            row = self.canvas.current_class
+        return row if 0 <= row < len(self.classes) else -1
+
+    def _class_dot(self, color: str) -> QIcon:
+        """Sınıf rengine karşılık gelen ikon — bir kez üretilir, paylaşılır."""
+        icon = self._dot_icons.get(color)
+        if icon is None:
+            icon = color_icon(color, 11)
+            self._dot_icons[color] = icon
+        return icon
+
+    def _refresh_class_marks(self):
+        """
+        Seçili sınıfı içeren resimlerin yanına o sınıfın renginde nokta koyar.
+
+        Tamamen bellekten çalışır (label_index), diske gitmez. Yalnızca durumu
+        DEĞİŞEN satırlara dokunulur; sınıflar arasında hızlı gezinmek bu
+        sayede liste ne kadar uzun olursa olsun takılmaz.
+        """
+        count = self.image_list.count()
+        if len(self._row_marks) != count:
+            self._row_marks = [-1] * count
+
+        class_id = self._active_class_id()
+        if class_id < 0 or not self.image_dir:
+            self._clear_class_marks()
+            return
+
+        icon = self._class_dot(self.classes.color_of(class_id))
+        empty = QIcon()
+        marked = 0
+        for row in range(count):
+            if row >= len(self.images):
+                break
+            wanted = class_id if self.label_index.contains(
+                self.images[row], class_id) else -1
+            if wanted >= 0:
+                marked += 1
+            if self._row_marks[row] == wanted:
+                continue                      # bu satır zaten doğru; dokunma
+            item = self.image_list.item(row)
+            if item is None:
+                continue
+            item.setIcon(icon if wanted >= 0 else empty)
+            self._row_marks[row] = wanted
+
+        self.image_count_label.setToolTip(
+            f"'{self.classes.name_of(class_id)}' {marked} resimde geçiyor."
+            if marked else "")
+
+    def _clear_class_marks(self):
+        empty = QIcon()
+        for row in range(len(self._row_marks)):
+            if self._row_marks[row] == -1:
+                continue
+            item = self.image_list.item(row)
+            if item is not None:
+                item.setIcon(empty)
+            self._row_marks[row] = -1
 
     def _apply_image_filter(self):
         """'Sadece etiketlenmemişler' filtresi: satırları gizler, listeyi bozmaz."""
         if not self.images or not self.label_dir:
             return
         only_unlabeled = self.only_unlabeled.isChecked()
+        only_class = self.only_current_class.isChecked()
+        class_id = self._active_class_id() if only_class else -1
         for row, path in enumerate(self.images):
             item = self.image_list.item(row)
             if item is None:
                 continue
             hidden = False
-            if only_unlabeled and row != self.current_index:
-                hidden = yolo_io.has_labels(path, self.label_dir)
+            # Açık resim asla gizlenmez: altından kayan liste yön duygusunu bozar
+            if row != self.current_index:
+                if only_unlabeled and yolo_io.has_labels(path, self.label_dir):
+                    hidden = True
+                # Sınıf filtresi de indeksten okunur; ek disk maliyeti yok
+                if not hidden and class_id >= 0 and \
+                        not self.label_index.contains(path, class_id):
+                    hidden = True
             item.setHidden(hidden)
 
     def _visible_rows(self) -> List[int]:
@@ -825,6 +949,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Kaydedilemedi", f"Dosya yazılamadı:\n{exc}")
             return False
 
+        # İndeksi yazdığımız kutulardan güncelle: diski tekrar okumaya gerek yok
+        self.label_index.set_for(path, (box[0] for box in boxes))
+
         name = os.path.basename(path)
         if name in self._pending_review:
             self._pending_review = review.unmark(self.label_dir, name)
@@ -902,7 +1029,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Bulunamadı",
                                     "Bu resim açık klasörde değil.")
             return
+        # Filtreler açıkken hedef resim gizli olabilir; ikisini de kaldırıyoruz
         self.only_unlabeled.setChecked(False)
+        self.only_current_class.setChecked(False)
         self._select_row(index)
         if box_index >= 0:
             boxes = self.canvas.boxes()
@@ -948,10 +1077,21 @@ class MainWindow(QMainWindow):
         hidden = self.canvas.hidden_classes()
         self.class_list.clear()
         for index, cls in enumerate(self.classes):
-            item = QListWidgetItem(color_icon(cls.color), f"{index}: {cls.name}")
+            is_hidden = index in hidden
+            # Gizlilik metne de yazılır: işaretsiz bir kutucuk koyu temada
+            # kolayca gözden kaçar ve kullanıcı "çizdiğim kutu görünmüyor"
+            # sanır. Durumun kendisi okunabilir olmalı.
+            label = f"{index}: {cls.name}" + ("   (gizli)" if is_hidden else "")
+            item = QListWidgetItem(color_icon(cls.color), label)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Unchecked if index in hidden else Qt.Checked)
-            item.setToolTip("Kutucuğu kaldırırsanız bu sınıfın kutuları gizlenir.")
+            item.setCheckState(Qt.Unchecked if is_hidden else Qt.Checked)
+            item.setToolTip(
+                "Bu sınıfın kutuları GİZLİ; kutucuğu işaretleyin.\n"
+                "Gizli kutular çizilebilir ama ekranda görünmez."
+                if is_hidden else
+                "Kutucuğu kaldırırsanız bu sınıfın kutuları gizlenir.")
+            if is_hidden:
+                item.setForeground(QColor(theme.HINT_COLOR[self._theme]))
             self.class_list.addItem(item)
         self._loading = False
 
@@ -988,6 +1128,9 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Eklenemedi", str(exc))
             return
+        # Yeni sınıf asla gizli doğmamalı: bu numara daha önce gizlenmiş bir
+        # sınıfa ait olabilir ve kullanıcı çizdiği kutuyu göremez.
+        self.canvas.set_class_hidden(index, False)
         self._update_class_list()
         self.class_list.setCurrentRow(index)
         self._persist_classes()
@@ -1070,11 +1213,14 @@ class MainWindow(QMainWindow):
             self.canvas.reassign_class(row, move_to)
             if self.label_dir:
                 yolo_io.reassign_label_files(self.label_dir, row, move_to)
+            self.label_index.rename_class(row, move_to)
 
         mapping = self.classes.remove(row)
         removed = self.canvas.apply_class_mapping(mapping)
         if self.label_dir:
             yolo_io.remap_label_files(self.label_dir, mapping)
+        # İndeks de aynı eşlemeyi görmeli; yoksa liste yanlış renk gösterir
+        self.label_index.apply_mapping(mapping)
 
         # Eski geri-al kayıtları artık eski kimliklere göre; geri alınırlarsa
         # sahipsiz kutu üretirler. Bu yüzden yığın boşaltılır.
@@ -1113,6 +1259,11 @@ class MainWindow(QMainWindow):
         if row >= 0:
             self.canvas.current_class = row
         self._update_active_class_label()
+        # Seçili sınıf değişti: soldaki renk işaretleri ve (açıksa) sınıf
+        # filtresi buna göre tazelenir. İkisi de bellekten okur.
+        self._refresh_class_marks()
+        if self.only_current_class.isChecked():
+            self._apply_image_filter()
 
     def _update_active_class_label(self):
         if not len(self.classes):
@@ -1132,6 +1283,7 @@ class MainWindow(QMainWindow):
             return
         self.canvas.current_class = row
         self._update_active_class_label()
+        self._refresh_class_marks()
         if self.canvas.assign_class_to_selection(row):
             self._update_box_list()
             self.status.showMessage(
@@ -1176,15 +1328,75 @@ class MainWindow(QMainWindow):
         self._refresh_notice()
 
     def _on_box_double_clicked(self, item):
-        class_id = self._ask_class(item.class_id)
-        if class_id is not None and class_id != item.class_id:
-            self.canvas.push_undo()
-            item.class_id = class_id
-            item.update()
-            self.canvas.mark_dirty()
-            self.canvas.notify_boxes_changed()
+        new_id = self._ask_class(item.class_id)
+        if new_id is not None and new_id != item.class_id:
+            self._apply_class_change(item, new_id)
         self._update_box_list()
         self._refresh_notice()
+
+    def _apply_class_change(self, item, new_id: int):
+        """
+        Bir kutunun sınıfını değiştirir — ama önce KAPSAMI sorar.
+
+        Üç kapsam vardır: yalnız seçili kutu, bu resimdeki aynı sınıftan tüm
+        kutular, ya da tüm veri seti. Kapsam sorulmadan yapılan değişiklik ya
+        çok az (kullanıcı yüzlerce kutuyu elle düzeltir) ya da çok fazla
+        (fark etmeden bütün klasör değişir) etki eder.
+
+        Seçenek yoksa soru da yoktur: tek kutuluk basit düzeltme, eskisi gibi
+        tek tıklamayla biter.
+        """
+        old_id = int(item.class_id)
+        selected = [box for box in self.canvas.selected_boxes() if not box.locked]
+        if item not in selected:
+            selected = [item]
+        image_count = sum(1 for box in self.canvas.boxes()
+                          if box.class_id == old_id)
+        dataset_files, dataset_boxes = (
+            yolo_io.count_class_usage(self.label_dir, old_id)
+            if self.label_dir else (0, 0))
+
+        scope = ClassScopeDialog.SELECTED
+        # Seçilecek bir şey yoksa diyalog gösterme: gereksiz tıklama üretir.
+        if image_count > len(selected) or dataset_boxes > image_count:
+            dialog = ClassScopeDialog(
+                self, self.classes.name_of(old_id), self.classes.name_of(new_id),
+                len(selected), image_count, dataset_files, dataset_boxes)
+            if dialog.exec_() != ClassScopeDialog.Accepted:
+                return
+            scope = dialog.scope()
+
+        self.canvas.push_undo()
+        if scope == ClassScopeDialog.SELECTED:
+            for box in selected:
+                box.class_id = new_id
+                box.update()
+            touched = len(selected)
+        else:
+            # IMAGE ve DATASET, açık resim için aynı işi yapar; DATASET ayrıca
+            # diske gider. Açık resmi de değiştirmek şart: aksi hâlde kullanıcı
+            # kaydettiğinde tuvaldeki eski değerler diski geri bozardı.
+            touched = self.canvas.reassign_class(old_id, new_id)
+
+        self.canvas.mark_dirty()
+        self.canvas.notify_boxes_changed()
+
+        if scope == ClassScopeDialog.DATASET:
+            self.save_current(silent=True)
+            changed = yolo_io.reassign_label_files(self.label_dir, old_id,
+                                                   new_id, backup=True)
+            self.label_index.rename_class(old_id, new_id)
+            # Disk değişti; tuval geri-al yığını eski sınıflara göre. Geri
+            # alınırsa açık resim diskten ayrışır, bu yüzden yığın boşaltılır.
+            self.canvas.clear_undo()
+            self._refresh_image_list_marks()
+            self.status.showMessage(
+                f"'{self.classes.name_of(new_id)}' olarak değiştirildi: "
+                f"{changed} dosya güncellendi (yedekler labels/.backup içinde).",
+                8000)
+        else:
+            self.status.showMessage(
+                f"{touched} kutu '{self.classes.name_of(new_id)}' oldu.", 4000)
 
     def change_class_of_selection(self):
         item = self.canvas.selected_box()
@@ -1639,6 +1851,7 @@ class MainWindow(QMainWindow):
 
     def _after_import(self, result: dict, message: str):
         self._load_classes_from_disk()
+        self._rebuild_label_index()
         self._refresh_image_list_marks()
         if self.current_index >= 0:
             self._load_image_at(self.current_index, force=True)
@@ -1762,6 +1975,8 @@ class MainWindow(QMainWindow):
             self.models_menu.addSeparator()
             self.models_menu.addAction(
                 "Model eğiterek oluştur...", self.train_model)
+            self.models_menu.addAction(
+                "Dışarıdan model ekle...", self.import_model)
             return
 
         for path in models:
@@ -1779,6 +1994,7 @@ class MainWindow(QMainWindow):
             action.triggered.connect(
                 lambda _checked=False, target=path: self._select_library_model(target))
         self.models_menu.addSeparator()
+        self.models_menu.addAction("Dışarıdan model ekle...", self.import_model)
         self.models_menu.addAction("Klasörü aç...", self._open_models_folder)
 
     def _select_library_model(self, path: str):
@@ -1920,13 +2136,23 @@ class MainWindow(QMainWindow):
             ("CLAHE (yerel kontrast)", imaging.HAS_CV2, "opencv-python-headless"),
             ("Model destekli ön-etiketleme", inference.available(), "onnxruntime"),
         ]
-        train_python = training.find_training_python(self.image_dir or "")
+        train_python, scanned = training.discover_training_python(
+            self.image_dir or "")
         feature_rows_extra = (
             f"<tr><td>Model eğitimi</td><td>"
-            + ("<span style='color:#2e7d32;'>✓ ortam kurulu</span><br>"
+            + ("<span style='color:#2e7d32;'>✓ ortam bulundu</span><br>"
                f"<code>{train_python}</code>" if train_python else
-               "<span style='color:#ef6c00;'>ortam kurulu değil</span> "
-               "(Yapay Zekâ → Model Eğit → Eğitim Ortamını Kur)")
+               f"<span style='color:#ef6c00;'>ultralytics'li ortam yok</span> "
+               f"({len(scanned)} Python tarandı — Yapay Zekâ → Model Eğit → "
+               f"Eğitim Ortamını Kur)")
+            + "</td></tr>"
+            + "<tr><td>.pt modelleri</td><td>"
+            + ("<span style='color:#2e7d32;'>✓ doğrudan çalıştırılabilir</span>"
+               if inference.has_ultralytics() else
+               ("<span style='color:#2e7d32;'>✓ ONNX'e çevrilerek "
+                "kullanılabilir</span>" if train_python else
+                "<span style='color:#ef6c00;'>çevrilemez</span> — önce eğitim "
+                "ortamı kurulmalı; .onnx modeller her hâlükârda çalışır"))
             + "</td></tr>")
         feature_rows = []
         for name, ready, package in features:
@@ -1958,19 +2184,31 @@ class MainWindow(QMainWindow):
                 self._missing_package_message(["onnxruntime", "numpy"]))
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "ONNX modeli seç", os.path.dirname(self._model_path or ""),
-            "ONNX modeli (*.onnx)")
+            self, "Model dosyasını seç", os.path.dirname(self._model_path or ""),
+            "YOLO modeli (*.onnx *.pt *.pth);;ONNX modeli (*.onnx);;"
+            "PyTorch ağırlığı (*.pt *.pth)")
         if path:
             self._load_model_path(path, silent=False)
 
     def _load_model_path(self, path: str, silent: bool = False) -> bool:
+        """
+        Modeli yükler. .pt dosyaları gerekirse bir kez ONNX'e çevrilir.
+
+        Kullanıcı açısından tek bir 'Model Yükle' vardır; hangi biçimin nasıl
+        çalıştırılacağı burada kararlaştırılır.
+        """
+        if inference.is_weights_file(path) and not inference.has_ultralytics():
+            converted = self._ensure_onnx(path, silent)
+            if not converted:
+                return False
+            path = converted
         try:
-            self._detector = inference.OnnxDetector(path)
+            self._detector = inference.load_detector(path)
         except Exception as exc:                     # model dosyası her şey olabilir
             self._detector = None
             if not silent:
                 QMessageBox.critical(self, "Model yüklenemedi",
-                                     f"Bu dosya bir YOLOv8 ONNX modeli olarak "
+                                     f"Bu dosya bir YOLOv8 modeli olarak "
                                      f"açılamadı:\n{exc}")
             return False
         self._model_path = path
@@ -1993,6 +2231,113 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"Model: {os.path.basename(path)}", 6000)
         return True
 
+    def _ensure_onnx(self, weights_path: str, silent: bool = False) -> str:
+        """
+        Bir .pt ağırlığını çalıştırılabilir ONNX'e dönüştürür (bir kez).
+
+        Uygulama torch taşımaz — taşısaydı .exe 2 GB'ı aşardı. Bu yüzden
+        dönüştürme, ultralytics'in kurulu olduğu eğitim ortamında alt süreç
+        olarak yapılır ve sonuç .pt'nin yanına yazılır. İkinci açılışta
+        dönüştürme tekrarlanmaz.
+        """
+        import subprocess
+
+        existing = inference.sibling_onnx(weights_path)
+        if os.path.isfile(existing):
+            try:
+                if os.path.getmtime(existing) >= os.path.getmtime(weights_path):
+                    return existing
+            except OSError:
+                return existing
+
+        python_exe, candidates = training.discover_training_python(
+            self.image_dir or "")
+        if not python_exe:
+            if not silent:
+                QMessageBox.information(
+                    self, "Dönüştürme yapılamıyor",
+                    f"<b>{os.path.basename(weights_path)}</b> bir PyTorch "
+                    f"ağırlığı. Çalıştırılabilmesi için bir kez ONNX'e "
+                    f"çevrilmesi gerekiyor; bunun için <code>ultralytics</code> "
+                    f"kurulu bir Python ortamı şart.<br><br>"
+                    f"{len(candidates)} Python ortamı tarandı, uygun olan "
+                    f"bulunamadı.<br><br>"
+                    f"Çözüm: <b>Yapay Zekâ → Model Eğit</b> penceresini açıp "
+                    f"<b>Eğitim Ortamını Kur</b> deyin.<br>"
+                    f"Alternatif: kendi ortamınızda "
+                    f"<code>yolo export model=... format=onnx</code> çalıştırıp "
+                    f"oluşan .onnx dosyasını yükleyin.")
+            return ""
+
+        if not silent:
+            reply = QMessageBox.question(
+                self, "ONNX'e çevrilsin mi?",
+                f"<b>{os.path.basename(weights_path)}</b> bir kez ONNX'e "
+                f"çevrilecek (genellikle 10-60 saniye).<br><br>"
+                f"Kullanılacak ortam:<br><code>{python_exe}</code><br><br>"
+                f"Sonuç dosyanın yanına kaydedilir; bir daha çevrilmez.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if reply != QMessageBox.Yes:
+                return ""
+
+        command = training.export_onnx_command(python_exe, weights_path)
+        self.status.showMessage("Model ONNX'e çevriliyor...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace",
+                                    timeout=900)
+        except Exception as exc:
+            if not silent:
+                QMessageBox.critical(self, "Dönüştürme başarısız", str(exc))
+            return ""
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        output = (result.stdout or "") + "\n" + (result.stderr or "")
+        produced = training.parse_marked(output, training.MARK_ONNX)
+        if produced and os.path.isfile(produced):
+            self.status.showMessage("Model ONNX'e çevrildi.", 5000)
+            return produced
+        if os.path.isfile(existing):    # export sessizce yan dosyaya yazmış olabilir
+            return existing
+
+        if not silent:
+            detail = training.parse_marked(output, training.MARK_ERROR) \
+                or (output.strip().splitlines() or ["(çıktı yok)"])[-1]
+            QMessageBox.critical(
+                self, "Dönüştürme başarısız",
+                f"Model ONNX'e çevrilemedi.<br><br><code>{detail[:400]}</code>")
+        return ""
+
+    def import_model(self):
+        """
+        Başka bir yerde eğitilmiş bir modeli proje kütüphanesine alır.
+
+        Kopyalanır, taşınmaz: kullanıcının orijinal dosyası yerinde kalır.
+        Kopyadan sonra model hemen yüklenir, böylece 'ekledim ama nasıl
+        kullanacağım' adımı ortadan kalkar.
+        """
+        if not self.image_dir:
+            QMessageBox.information(self, "Klasör yok",
+                                    "Önce bir resim klasörü açın; model o "
+                                    "projenin kütüphanesine eklenecek.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Kütüphaneye eklenecek modeli seçin", os.path.expanduser("~"),
+            "YOLO modeli (*.onnx *.pt *.pth)")
+        if not path:
+            return
+        try:
+            target = self.model_library().import_model(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Eklenemedi", str(exc))
+            return
+        self.status.showMessage(
+            f"Model kütüphaneye eklendi: {os.path.basename(target)}", 6000)
+        self._load_model_path(target, silent=False)
+
     def predict(self):
         if not inference.available():
             QMessageBox.information(
@@ -2002,7 +2347,7 @@ class MainWindow(QMainWindow):
         if self._detector is None:
             if not self._model_path or not self._load_model_path(self._model_path, True):
                 QMessageBox.information(self, "Model yok",
-                                        "Önce Yapay Zekâ → ONNX Modeli Yükle.")
+                                        "Önce Yapay Zekâ → Model Yükle.")
                 return
         if not self.images:
             QMessageBox.information(self, "Klasör yok", "Önce bir resim klasörü açın.")
@@ -2118,6 +2463,7 @@ class MainWindow(QMainWindow):
         progress.close()
         review.save_pending(self.label_dir, pending)
         self._pending_review = pending
+        self._rebuild_label_index()
         self._refresh_image_list_marks()
         if self.current_index >= 0:
             self._load_image_at(self.current_index, force=True)
@@ -2150,7 +2496,7 @@ class MainWindow(QMainWindow):
     def show_about(self):
         QMessageBox.about(
             self, "Hakkında",
-            f"<b>{APP_TITLE}</b><br><br>"
+            f"<b>{APP_TITLE}</b> &middot; sürüm {__version__}<br><br>"
             "PyQt5 ile yazılmış YOLOv8 uyumlu etiketleme istasyonu.<br>"
             "Etiketler <code>&lt;class_id&gt; &lt;x_center&gt; &lt;y_center&gt; "
             "&lt;width&gt; &lt;height&gt;</code> biçiminde, 0-1 aralığına "

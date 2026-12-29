@@ -137,7 +137,7 @@ class TestExport(unittest.TestCase):
         with open(result["yaml"], encoding="utf-8") as f:
             content = f.read()
         self.assertIn("nc: 2", content)
-        self.assertIn("0: aku", content)
+        self.assertIn("names: [aku, msda]", content)
         self.assertIn("train: images/train", content)
 
     def test_missing_label_becomes_empty_file(self):
@@ -154,6 +154,72 @@ class TestExport(unittest.TestCase):
             split, self.labels, self.out, ["aku"], "copy",
             progress=lambda done, total, name: done < 2)
         self.assertTrue(result["cancelled"])
+
+
+class TestDataYaml(unittest.TestCase):
+    """
+    data.yaml, YOLO'nun veri setini nasıl okuyacağını söyleyen tek dosyadır.
+    `names` listesindeki SIRA sınıf kimliğidir; bozulursa model yanlış sınıfı
+    öğrenir ve bu, eğitim bitene kadar fark edilmez.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "data.yaml")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_names_written_as_flow_list(self):
+        dataset.write_data_yaml(self.path, "/veri", ["aku", "kapak", "govde"])
+        self.assertIn("names: [aku, kapak, govde]", self.read())
+        self.assertIn("nc: 3", self.read())
+
+    def test_required_keys_present(self):
+        dataset.write_data_yaml(self.path, "/veri/set", ["aku"])
+        content = self.read()
+        for key in ("path:", "train: images/train", "val: images/val",
+                    "test: images/test", "nc:", "names:"):
+            self.assertIn(key, content)
+
+    def test_test_split_omitted_when_absent(self):
+        dataset.write_data_yaml(self.path, "/veri", ["aku"], include_test=False)
+        self.assertNotIn("test: images/test", self.read())
+
+    def test_windows_paths_use_forward_slashes(self):
+        dataset.write_data_yaml(self.path, "C:\\veri\\set", ["aku"])
+        # YAML'da ters bölü kaçış karakteridir; ileri bölü her platformda çalışır
+        self.assertNotIn("C:\\veri", self.read())
+
+    def test_special_characters_are_quoted(self):
+        dataset.write_data_yaml(self.path, "/veri",
+                                ["aku: ust", "kapak, alt", "normal"])
+        content = self.read()
+        self.assertIn('"aku: ust"', content)
+        self.assertIn('"kapak, alt"', content)
+
+    def test_numeric_and_boolean_names_are_quoted(self):
+        # Tırnaksız "0" ya da "true" YAML'da metin değil sayı/bool olur
+        dataset.write_data_yaml(self.path, "/veri", ["0", "true", "3.5"])
+        content = self.read()
+        for name in ('"0"', '"true"', '"3.5"'):
+            self.assertIn(name, content)
+
+    def test_empty_class_list_is_valid(self):
+        dataset.write_data_yaml(self.path, "/veri", [])
+        content = self.read()
+        self.assertIn("nc: 0", content)
+        self.assertIn("names: []", content)
+
+    def test_order_matches_class_ids(self):
+        names = ["sifir", "bir", "iki"]
+        dataset.write_data_yaml(self.path, "/veri", names)
+        listed = self.read().split("names: [")[1].split("]")[0].split(", ")
+        self.assertEqual(listed, names)
 
 
 class TestBackup(unittest.TestCase):

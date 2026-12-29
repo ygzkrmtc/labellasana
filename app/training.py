@@ -65,6 +65,208 @@ def find_training_python(project_dir: str) -> Optional[str]:
     return candidate if os.path.isfile(candidate) else None
 
 
+# --------------------------------------------- Python yorumlayıcısı keşfi
+#
+# "Python seçiniz" diyaloğu kullanıcıyı zorlar: makinede birden çok Python
+# olur ve hangisinde ultralytics kurulu olduğunu kullanıcı bilmez; yanlışını
+# seçince eğitim sessizce başlamaz. Bu yüzden önce biz arıyoruz.
+#
+# Arama iki aşamalıdır:
+#   1. Ucuz tarama (burada): aday yorumlayıcıların site-packages klasöründe
+#      ultralytics var mı diye dosya sistemine bakılır. Hiç alt süreç
+#      başlatılmaz, dolayısıyla anlıktır ve arayüzü dondurmaz.
+#   2. Pahalı doğrulama (train_dialog): yalnızca kazanan aday gerçekten
+#      çalıştırılıp sürüm ve GPU bilgisi alınır.
+
+def interpreter_prefix(python_exe: str) -> str:
+    """python.exe yolundan kurulum kökünü çıkarır (bin/ ve Scripts/ bir üst)."""
+    folder = os.path.dirname(os.path.abspath(python_exe))
+    if os.path.basename(folder).lower() in ("bin", "scripts"):
+        return os.path.dirname(folder)
+    return folder
+
+
+def site_packages_dirs(python_exe: str) -> List[str]:
+    """Bu yorumlayıcıya ait olabilecek site-packages klasörleri."""
+    import glob as _glob
+
+    prefix = interpreter_prefix(python_exe)
+    candidates = [
+        os.path.join(prefix, "Lib", "site-packages"),        # Windows
+        os.path.join(prefix, "lib", "site-packages"),
+    ]
+    candidates += _glob.glob(os.path.join(prefix, "lib", "python3.*",
+                                          "site-packages"))
+    return [path for path in candidates if os.path.isdir(path)]
+
+
+def has_package(python_exe: str, package: str = "ultralytics") -> bool:
+    """
+    Paket, alt süreç başlatmadan, klasör bakarak aranır.
+
+    Hem klasör hâlindeki paketleri (ultralytics/) hem de tek dosyalık ya da
+    yalnızca dağıtım bilgisi bırakan kurulumları (ultralytics-8.3.0.dist-info)
+    kabul eder.
+    """
+    import glob as _glob
+
+    if not python_exe or not os.path.isfile(python_exe):
+        return False
+    for folder in site_packages_dirs(python_exe):
+        if os.path.isdir(os.path.join(folder, package)):
+            return True
+        if os.path.isfile(os.path.join(folder, package + ".py")):
+            return True
+        if _glob.glob(os.path.join(folder, package + "-*.dist-info")):
+            return True
+    return False
+
+
+def candidate_pythons(project_dir: str = "") -> List[str]:
+    """
+    Denenmeye değer Python yorumlayıcıları — öncelik sırasıyla, tekrarsız.
+
+    Sıra bilinçlidir: en özelden en genele. Proje için özel kurulmuş ortam
+    her zaman önce gelir, çünkü kullanıcının niyeti en net orada bellidir.
+    """
+    found: List[str] = []
+    seen = set()
+
+    def add(path):
+        if not path:
+            return
+        try:
+            real = os.path.normcase(os.path.realpath(path))
+        except OSError:
+            return
+        if real in seen or not os.path.isfile(path):
+            return
+        seen.add(real)
+        found.append(path)
+
+    if project_dir:                                   # proje yanındaki ortam
+        add(venv_python(training_env_dir(project_dir)))
+    add(base_python())                                # uygulamanın Python'u
+    virtual_env = os.environ.get("VIRTUAL_ENV") or os.environ.get("CONDA_PREFIX")
+    if virtual_env:
+        add(venv_python(virtual_env))
+    for name in ("python", "python3"):                # PATH üzerindekiler
+        add(shutil.which(name))
+    for path in _common_install_paths():              # yaygın konumlar
+        add(path)
+    return found
+
+
+def _common_install_paths() -> List[str]:
+    """İşletim sistemine göre Python'un tipik olarak kurulduğu yerler."""
+    import glob as _glob
+
+    home = os.path.expanduser("~")
+    patterns: List[str] = []
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA",
+                               os.path.join(home, "AppData", "Local"))
+        patterns += [
+            os.path.join(local, "Programs", "Python", "Python3*", "python.exe"),
+            os.path.join("C:\\", "Python3*", "python.exe"),
+            os.path.join(home, "anaconda3", "python.exe"),
+            os.path.join(home, "miniconda3", "python.exe"),
+            os.path.join(home, "anaconda3", "envs", "*", "python.exe"),
+            os.path.join(home, "miniconda3", "envs", "*", "python.exe"),
+        ]
+    else:
+        patterns += [
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            os.path.join(home, "anaconda3", "bin", "python"),
+            os.path.join(home, "miniconda3", "bin", "python"),
+            os.path.join(home, "miniconda3", "envs", "*", "bin", "python"),
+        ]
+    results: List[str] = []
+    for pattern in patterns:
+        results.extend(sorted(_glob.glob(pattern), reverse=True))  # yeni önce
+    return results
+
+
+def discover_training_python(project_dir: str = "") -> Tuple[Optional[str],
+                                                             List[str]]:
+    """
+    Ultralytics'i kurulu olan ilk yorumlayıcıyı bulur.
+
+    Dönüş: (bulunan_veya_None, denenen_adaylar)
+    Hiçbirinde ultralytics yoksa None döner — bu durumda arayüz kurulum
+    teklif eder; kullanıcıyı "python.exe seç" diyaloğuna atmaz.
+    """
+    candidates = candidate_pythons(project_dir)
+    for path in candidates:
+        if has_package(path, "ultralytics"):
+            return path, candidates
+    return None, candidates
+
+
+def install_package_command(python_exe: str, *packages: str) -> List[str]:
+    """
+    Seçilen yorumlayıcıya paket kuran komut — argümanlar her zaman liste.
+
+    Liste biçimi şart: yol boşluk içerdiğinde ("C:\\Program Files\\...")
+    tek metinlik komut satırı parçalanır ve komut yanlış çalışır.
+    """
+    return [python_exe, "-m", "pip", "install", *packages]
+
+
+def export_onnx_command(python_exe: str, weights_path: str,
+                        imgsz: int = 640, opset: int = 12) -> List[str]:
+    """
+    Bir .pt ağırlığını .onnx'e çeviren komut.
+
+    Neden gerekli: uygulama (ve özellikle .exe) torch/ultralytics taşımaz —
+    taşısaydı kurulum 2 GB'ı aşardı. Bu yüzden .pt dosyaları, ultralytics'in
+    kurulu olduğu eğitim ortamında bir kez ONNX'e çevrilir; uygulama sadece
+    hafif onnxruntime ile tahmin yapar.
+    """
+    code = (
+        "import sys\n"
+        "from ultralytics import YOLO\n"
+        "try:\n"
+        f"    out = YOLO(sys.argv[1]).export(format='onnx', imgsz={int(imgsz)}, "
+        f"opset={int(opset)})\n"
+        f"    print('{MARK_ONNX}' + str(out))\n"
+        "except Exception as exc:\n"
+        f"    print('{MARK_ERROR}' + repr(exc))\n"
+        "    sys.exit(1)\n"
+    )
+    return [python_exe, "-c", code, weights_path]
+
+
+def parse_marked(output: str, mark: str) -> Optional[str]:
+    """Alt sürecin çıktısındaki işaretli satırdan değeri çeker."""
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(mark):
+            return stripped[len(mark):].strip()
+    return None
+
+
+def quote_command(parts: Sequence[str]) -> str:
+    """
+    Komutu günlüğe yazmak için okunur hâle getirir.
+
+    Yalnızca gösterim içindir: gerçek çalıştırma her zaman liste ile yapılır.
+    Boşluk içeren parçalar tırnaklanır ki kullanıcı satırı kopyalayıp
+    terminale yapıştırdığında aynı komut çalışsın.
+    """
+    out = []
+    for part in parts:
+        text = str(part)
+        if not text:
+            out.append('""')
+        elif any(ch.isspace() for ch in text) or '"' in text:
+            out.append('"' + text.replace('"', '\\"') + '"')
+        else:
+            out.append(text)
+    return " ".join(out)
+
+
 def work_dir(project_dir: str) -> str:
     return os.path.join(project_dir, WORK_DIRNAME)
 
@@ -292,7 +494,15 @@ def parse_line(line: str) -> Optional[dict]:
 
 # ------------------------------------------------------------------ kütüphane
 class ModelLibrary:
-    """Proje klasöründeki `models/` dizininde duran ONNX modelleri."""
+    """
+    Proje klasöründeki `models/` dizininde duran modeller.
+
+    Hem uygulamanın kendi eğittiği ONNX'ler hem de dışarıdan içe aktarılan
+    ağırlıklar burada durur; menü bu klasörü okur. Böylece "modeli nereye
+    koymuştum" sorusu ortadan kalkar.
+    """
+
+    EXTENSIONS = (".onnx", ".pt", ".pth")
 
     def __init__(self, project_dir: str):
         self.project_dir = project_dir or ""
@@ -304,12 +514,12 @@ class ModelLibrary:
         return self.directory
 
     def list_models(self) -> List[str]:
-        """Yeniden eskiye doğru sıralı ONNX dosyaları."""
+        """Yeniden eskiye doğru sıralı model dosyaları (.onnx / .pt / .pth)."""
         if not self.directory or not os.path.isdir(self.directory):
             return []
         entries = []
         for name in os.listdir(self.directory):
-            if not name.lower().endswith(".onnx"):
+            if not name.lower().endswith(self.EXTENSIONS):
                 continue
             path = os.path.join(self.directory, name)
             if os.path.isfile(path):
@@ -319,6 +529,32 @@ class ModelLibrary:
                     entries.append((0.0, path))
         entries.sort(reverse=True)
         return [path for _, path in entries]
+
+    def import_model(self, source_path: str, name: str = "") -> str:
+        """
+        Dışarıdan bir model dosyasını kütüphaneye kopyalar (uzantısı korunur).
+
+        Aynı adda bir dosya varsa üzerine yazmak yerine sona sayı eklenir:
+        kullanıcının daha önce içe aktardığı bir model sessizce kaybolmaz.
+        """
+        if not os.path.isfile(source_path):
+            raise FileNotFoundError(source_path)
+        extension = os.path.splitext(source_path)[1].lower()
+        if extension not in self.EXTENSIONS:
+            raise ValueError(f"Desteklenmeyen model biçimi: {extension}")
+        self.ensure()
+
+        stem = safe_name(name) or safe_name(
+            os.path.splitext(os.path.basename(source_path))[0]) or "model"
+        target = os.path.join(self.directory, stem + extension)
+        counter = 2
+        while os.path.exists(target) and \
+                os.path.abspath(target) != os.path.abspath(source_path):
+            target = os.path.join(self.directory, f"{stem}_{counter}{extension}")
+            counter += 1
+        if os.path.abspath(source_path) != os.path.abspath(target):
+            shutil.copy2(source_path, target)
+        return target
 
     def register(self, source_path: str, name: str) -> str:
         """Eğitilmiş ONNX'i kütüphaneye kopyalar; hedef yolu döndürür."""

@@ -362,6 +362,103 @@ class OnnxDetector:
                            num_classes=len(self.class_names) or None)
 
 
+class UltralyticsDetector:
+    """
+    `.pt` ağırlıklarını doğrudan çalıştıran sarmalayıcı.
+
+    Yalnızca ultralytics'in uygulamayla AYNI Python'da kurulu olduğu durumda
+    kullanılabilir; paketlenmiş .exe'de asla. Arayüzü OnnxDetector ile birebir
+    aynıdır (path / size / class_names / predict), böylece çağıran taraf
+    hangisini kullandığını bilmek zorunda kalmaz.
+    """
+
+    def __init__(self, model_path: str, size: int = 640):
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(model_path)
+        if not has_ultralytics():
+            raise RuntimeError(
+                "Bu Python ortamında 'ultralytics' kurulu değil; .pt dosyaları "
+                "doğrudan çalıştırılamaz. Model ONNX'e çevrilmelidir.")
+        from ultralytics import YOLO      # ağır içe aktarma: sadece gerekince
+
+        self.path = model_path
+        self.size = int(size)
+        self.input_shape = (int(size), int(size))
+        self._model = YOLO(model_path)
+        names = getattr(self._model, "names", None) or {}
+        if isinstance(names, dict):
+            try:
+                self.class_names = [str(names[key])
+                                    for key in sorted(names, key=int)]
+            except (ValueError, TypeError):
+                self.class_names = [str(value) for value in names.values()]
+        else:
+            self.class_names = [str(value) for value in names]
+
+    def predict(self, image, conf_threshold: float = 0.25,
+                iou_threshold: float = 0.45) -> List[Detection]:
+        results = self._model.predict(
+            image, imgsz=self.size, conf=conf_threshold, iou=iou_threshold,
+            verbose=False)
+        detections: List[Detection] = []
+        for result in results:
+            boxes = getattr(result, "boxes", None)
+            if boxes is None:
+                continue
+            for row, cls, score in zip(boxes.xyxy.tolist(),
+                                       boxes.cls.tolist(),
+                                       boxes.conf.tolist()):
+                x1, y1, x2, y2 = row
+                detections.append((int(cls), float(x1), float(y1),
+                                   float(x2), float(y2), float(score)))
+        return detections
+
+
+def has_ultralytics() -> bool:
+    """Uygulamanın çalıştığı Python'da ultralytics var mı? (içe aktarmadan)"""
+    import importlib.util
+    try:
+        return importlib.util.find_spec("ultralytics") is not None
+    except (ImportError, ValueError):                  # pragma: no cover
+        return False
+
+
+def is_weights_file(path: str) -> bool:
+    """PyTorch ağırlığı mı? (.pt / .pth)"""
+    return os.path.splitext(path)[1].lower() in (".pt", ".pth")
+
+
+def is_onnx_file(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() == ".onnx"
+
+
+def sibling_onnx(weights_path: str) -> str:
+    """Bir .pt dosyasının yanında beklenen .onnx yolu."""
+    return os.path.splitext(weights_path)[0] + ".onnx"
+
+
+def load_detector(model_path: str, size: Optional[int] = None):
+    """
+    Uzantıya göre doğru sarmalayıcıyı kurar.
+
+    .onnx -> OnnxDetector (her zaman çalışır)
+    .pt   -> ultralytics varsa UltralyticsDetector; yoksa yanında hazır bir
+             .onnx varsa o; ikisi de yoksa RuntimeError — çağıran taraf
+             dönüştürme teklif eder.
+    """
+    if is_weights_file(model_path):
+        if has_ultralytics():
+            return UltralyticsDetector(model_path, size or 640)
+        converted = sibling_onnx(model_path)
+        if os.path.isfile(converted):
+            return OnnxDetector(converted, size)
+        raise RuntimeError(
+            "'.pt' dosyalarını çalıştırmak için 'ultralytics' gerekir. "
+            "Model bir kez ONNX'e çevrilirse uygulama onu tek başına "
+            "kullanabilir.")
+    return OnnxDetector(model_path, size)
+
+
 def map_model_classes(model_names: Sequence[str],
                       project_names: Sequence[str]) -> dict:
     """
