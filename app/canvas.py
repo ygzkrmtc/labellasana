@@ -127,12 +127,28 @@ class BoxItem(QGraphicsRectItem):
             return f"🔒 {name}"
         return name
 
-    def handle_rects(self):
-        rect = self.rect()
+    def _handle_margin(self) -> float:
+        """
+        Tutamak yarıçapı — kutunun üçte birinden büyük olamaz.
+
+        Sabit bir yarıçap, ekranda küçük görünen kutularda tutamak alanlarının
+        kutunun tamamını kaplamasına yol açıyordu: kutunun her noktası bir
+        tutamak sayıldığı için sürükleme TAŞIMA değil BOYUTLANDIRMA olarak
+        yorumlanıyor ve kutu 3x3'e çöküyordu. Orta üçte biri her zaman boş
+        bırakılırsa taşıma her ölçekte mümkün kalır.
+        """
         margin = self._margin()
+        rect = self.rect()
+        limit = min(abs(rect.width()), abs(rect.height())) / 3.0
+        if limit <= 0:
+            return margin
+        return max(min(margin, limit), 0.25)
+
+    def handle_points(self):
+        rect = self.rect()
         cx = (rect.left() + rect.right()) / 2.0
         cy = (rect.top() + rect.bottom()) / 2.0
-        points = {
+        return {
             self.TL: (rect.left(), rect.top()),
             self.TC: (cx, rect.top()),
             self.TR: (rect.right(), rect.top()),
@@ -142,16 +158,32 @@ class BoxItem(QGraphicsRectItem):
             self.BC: (cx, rect.bottom()),
             self.BR: (rect.right(), rect.bottom()),
         }
+
+    def handle_rects(self):
+        margin = self._handle_margin()
         return {key: QRectF(x - margin, y - margin, 2 * margin, 2 * margin)
-                for key, (x, y) in points.items()}
+                for key, (x, y) in self.handle_points().items()}
 
     def handle_at(self, position: QPointF) -> Optional[int]:
+        """
+        Noktaya EN YAKIN tutamak; hiçbiri yeterince yakın değilse None (taşı).
+
+        Sırayla gezip 'içine düşen ilk tutamak'ı döndürmek yanlıştı: alanlar
+        üst üste bindiğinde sonuç, sözlükteki sıraya göre hep sol üst köşe
+        çıkıyordu. Sağ alt köşeye basmak 'sağ orta'yı, sol alta basmak
+        'sol orta'yı veriyordu.
+        """
         if not self.isSelected() or self.locked:
             return None
-        for key, rect in self.handle_rects().items():
-            if rect.contains(position):
-                return key
-        return None
+        margin = self._handle_margin()
+        best_key, best_distance = None, None
+        for key, (x, y) in self.handle_points().items():
+            distance = max(abs(position.x() - x), abs(position.y() - y))
+            if distance > margin:
+                continue
+            if best_distance is None or distance < best_distance:
+                best_key, best_distance = key, distance
+        return best_key
 
     # ---------------------------------------------------------- çizim
     def paint(self, painter: QPainter, option, widget=None):
@@ -303,7 +335,13 @@ class BoxItem(QGraphicsRectItem):
         event.accept()
 
     def mouseReleaseEvent(self, event):
-        if self._drag_mode is not None:
+        # Sadece gerçekten bir şey değiştiyse 'kaydedilmedi' işareti koy.
+        # _drag_mode her basışta doluyor, dolayısıyla kutuyu yalnızca SEÇMEK
+        # için tıklamak da resmi değişmiş sayıyordu: başlıkta yıldız çıkıyor,
+        # sonraki resme geçerken "kaydedilsin mi?" soruluyor ve her bakılan
+        # resim için .backup klasörüne aynı içerik tekrar tekrar yazılıyordu.
+        # _undo_pushed yalnızca ilk fare hareketinde doğru olur; ölçüt bu.
+        if self._drag_mode is not None and self._undo_pushed:
             self.prepareGeometryChange()
             self.setRect(self.rect().normalized())
             self._canvas.mark_dirty()
@@ -360,6 +398,30 @@ class BoxItem(QGraphicsRectItem):
                 top = bottom - MIN_BOX_PX
             else:
                 bottom = top + MIN_BOX_PX
+
+        # En küçük boy düzeltmesi resmin DIŞINA taşabilir: kenara yaslanmış
+        # 1 piksellik bir kutuyu genişletmek sağ kenarı resmin ötesine
+        # itiyordu. Kayan kutuyu geri içeri al; resim 3 pikselden darsa
+        # kutuyu resmin kendisiyle sınırla.
+        if not image.isEmpty():
+            width = right - left
+            height = bottom - top
+            if width >= image.width():
+                left, right = image.left(), image.right()
+            elif right > image.right():
+                right = image.right()
+                left = right - width
+            elif left < image.left():
+                left = image.left()
+                right = left + width
+            if height >= image.height():
+                top, bottom = image.top(), image.bottom()
+            elif bottom > image.bottom():
+                bottom = image.bottom()
+                top = bottom - height
+            elif top < image.top():
+                top = image.top()
+                bottom = top + height
         return QRectF(QPointF(left, top), QPointF(right, bottom))
 
     def nudge(self, dx: float, dy: float, resize: bool = False) -> None:
@@ -605,14 +667,26 @@ class Canvas(QGraphicsView):
         self.mark_dirty()
         return len(selected)
 
-    def clear_boxes(self) -> bool:
-        if not self._boxes:
+    def clear_boxes(self, include_locked: bool = False) -> bool:
+        """
+        Açık resimdeki kutuları siler.
+
+        Kilitli kutular varsayılan olarak korunur: kilidin amacı tam da
+        toplu işlemlerden muaf tutmaktır. Eskiden 'tüm kutuları sil' ve
+        inceleme reddi, kilitli kutuları da sessizce siliyordu.
+        """
+        targets = [item for item in self._boxes
+                   if include_locked or not item.locked]
+        if not targets:
             return False
         self.push_undo()
-        for item in list(self._boxes):
+        for item in targets:
             self.remove_box(item)
         self.mark_dirty()
         return True
+
+    def locked_count(self) -> int:
+        return sum(1 for item in self._boxes if item.locked)
 
     def selected_boxes(self) -> List[BoxItem]:
         return [b for b in self._boxes if b.isSelected()]
@@ -742,6 +816,11 @@ class Canvas(QGraphicsView):
 
     def discard_proposals(self) -> int:
         pending = self.proposals()
+        if not pending:
+            return 0
+        # Geri alınabilir olmalı: Esc'e yanlışlıkla basmak bir tahmin turunun
+        # tamamını geri getirilemez biçimde siliyordu.
+        self.push_undo()
         for item in pending:
             self.remove_box(item)
         return len(pending)
@@ -751,6 +830,8 @@ class Canvas(QGraphicsView):
         self._boxes_visible = bool(visible)
         for item in self._boxes:
             self._apply_visibility(item)
+        # Gizlenen kutu seçimden düşer; dinleyen taraf bunu duymalı
+        self.notify_selection()
 
     def boxes_visible(self) -> bool:
         return self._boxes_visible
@@ -759,6 +840,7 @@ class Canvas(QGraphicsView):
         self._hidden_classes = set(hidden or ())
         for item in self._boxes:
             self._apply_visibility(item)
+        self.notify_selection()
 
     def hidden_classes(self) -> Set[int]:
         return set(self._hidden_classes)
@@ -899,9 +981,23 @@ class Canvas(QGraphicsView):
         if self._pixmap_item is None:
             return
         self.fitInView(self._pixmap_item, Qt.KeepAspectRatio)
+        self._clamp_scale()
         self._fit = True
         self._sync_item_scales()
         self.zoomChanged.emit(self.current_scale())
+
+    def _clamp_scale(self) -> None:
+        """
+        fitInView ölçek sınırlarını tanımaz. Çok küçük bir resim sığdırılınca
+        ölçek MAX_SCALE'in üstüne çıkıyor, sonraki 'yakınlaştır' isteği ise
+        sınıra çekildiği için UZAKLAŞTIRIYORDU. Sığdırmadan sonra sınıra çek.
+        """
+        current = self.current_scale()
+        if current <= 0:
+            return
+        target = max(self.MIN_SCALE, min(self.MAX_SCALE, current))
+        if abs(target - current) > 1e-9:
+            self.scale(target / current, target / current)
 
     def zoom_reset_100(self) -> None:
         if self._pixmap_item is None:
@@ -917,6 +1013,7 @@ class Canvas(QGraphicsView):
             return
         self.fitInView(item.rect().adjusted(-margin, -margin, margin, margin),
                        Qt.KeepAspectRatio)
+        self._clamp_scale()
         self._fit = False
         self._sync_item_scales()
         self.zoomChanged.emit(self.current_scale())

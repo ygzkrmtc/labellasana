@@ -67,22 +67,33 @@ def missing_packages() -> List[str]:
 
 
 # ------------------------------------------------------------------ ön işleme
-def letterbox(image, size: int = 640, color: int = 114):
+def letterbox(image, size=640, color: int = 114):
     """
-    Resmi en-boy oranını bozmadan `size`x`size` tuvale oturtur.
+    Resmi en-boy oranını bozmadan hedef tuvale oturtur.
+
+    `size` bir tamsayı (kare tuval) ya da (yükseklik, genişlik) olabilir:
+    `yolo export imgsz=[480,640]` ile üretilmiş dikdörtgen girişli modeller
+    kare varsayımıyla her çağrıda hata veriyordu.
 
     Dönüş: (tuval, oran, pad_x, pad_y). Kutuları geri çevirmek için bu üç
     değer gerekir — burada yapılan hata, kutuların resmin yanlış yerine
     düşmesi olarak görünür, bu yüzden ayrı bir fonksiyon ve ayrı testi var.
     """
+    if isinstance(size, (tuple, list)):
+        target_h, target_w = int(size[0]), int(size[1])
+    else:
+        target_h = target_w = int(size)
+    if target_h <= 0 or target_w <= 0:
+        raise ValueError("Geçersiz hedef boyut")
+
     height, width = image.shape[:2]
     if height <= 0 or width <= 0:
         raise ValueError("Geçersiz resim boyutu")
-    ratio = min(size / width, size / height)
+    ratio = min(target_w / width, target_h / height)
     new_w = max(1, int(round(width * ratio)))
     new_h = max(1, int(round(height * ratio)))
-    pad_x = (size - new_w) / 2.0
-    pad_y = (size - new_h) / 2.0
+    pad_x = (target_w - new_w) / 2.0
+    pad_y = (target_h - new_h) / 2.0
 
     if _HAS_CV2:
         resized = _cv2.resize(image, (new_w, new_h), interpolation=_cv2.INTER_LINEAR)
@@ -91,7 +102,7 @@ def letterbox(image, size: int = 640, color: int = 114):
         xs = (np.arange(new_w) / ratio).astype(np.int32).clip(0, width - 1)
         resized = image[ys][:, xs]
 
-    canvas = np.full((size, size, image.shape[2]), color, dtype=np.uint8)
+    canvas = np.full((target_h, target_w, image.shape[2]), color, dtype=np.uint8)
     top, left = int(round(pad_y)), int(round(pad_x))
     canvas[top:top + new_h, left:left + new_w] = resized
     return canvas, ratio, float(left), float(top)
@@ -132,7 +143,14 @@ def class_aware_nms(boxes, scores, class_ids, iou_threshold: float = 0.45) -> Li
         return []
     boxes = np.asarray(boxes, dtype=np.float32)
     class_ids = np.asarray(class_ids)
-    span = float(np.max(boxes)) + 1.0 if boxes.size else 1.0
+    # Kaydırma miktarı koordinatların TÜM aralığını aşmalı. Yalnızca en büyük
+    # değere bakmak, negatif koordinat varken (NMS kırpmadan önce çalışınca
+    # olur) yetersiz bir kaydırma üretir ve farklı sınıflar yine birbirini
+    # bastırır.
+    if boxes.size:
+        span = float(np.max(boxes) - np.min(boxes)) + 1.0
+    else:
+        span = 1.0
     offset = class_ids.astype(np.float32)[:, None] * span
     return nms(boxes + offset, scores, iou_threshold)
 
@@ -170,6 +188,9 @@ def decode_output(output, conf_threshold: float = 0.25,
     predictions = array
     attributes = predictions.shape[1]
 
+    # Objectness sütunu YALNIZCA sınıf sayısı biliniyorsa güvenle tanınır.
+    # Bilinmiyorsa v8 varsayılır ve belirsizlik model yüklenirken kullanıcıya
+    # bildirilir (bkz. layout_is_ambiguous).
     v5_layout = (num_classes is not None and attributes == num_classes + 5)
     if v5_layout:
         objectness = predictions[:, 4]
@@ -195,8 +216,30 @@ def decode_output(output, conf_threshold: float = 0.25,
     return boxes.astype(np.float32), confidences.astype(np.float32), class_ids
 
 
+def layout_is_ambiguous(attributes: int, num_classes: Optional[int]) -> bool:
+    """
+    Sınıf adları olmadan çıktı düzeni kesin bilinebilir mi?
+
+    Bilinemez. 4. sütun YOLOv5'te objectness, YOLOv8'de 0. sınıfın puanıdır
+    ve ikisi de 0..1 aralığındadır; 0. sınıfı baskın bir v8 modeli ile bir v5
+    modeli sayısal olarak birbirinin aynısıdır. Bu yüzden TAHMİN YÜRÜTMÜYORUZ:
+    v8 varsayılır (bugün yaygın olan dışa aktarım) ve belirsizlik kullanıcıya
+    söylenir. Sessizce yanlış skor üretmektense eksik bilgiyi bildirmek daha
+    iyidir; ultralytics ile yapılan normal bir dışa aktarım sınıf adlarını
+    zaten yazar ve bu durum hiç oluşmaz.
+    """
+    return num_classes is None and attributes >= 6
+
+
+def _plausible_scores(scores) -> bool:
+    """Güven değerleri 0..1 dışına çıkıyorsa çözümleme düzeni yanlıştır."""
+    if scores.size == 0:
+        return True
+    return bool(float(scores.min()) >= -1e-6 and float(scores.max()) <= 1.0 + 1e-6)
+
+
 def scale_boxes(boxes, ratio: float, pad_x: float, pad_y: float,
-                orig_w: int, orig_h: int):
+                orig_w: int, orig_h: int, clip: bool = True):
     """Letterbox uzayındaki kutuları orijinal resim pikseline geri çevirir."""
     if len(boxes) == 0:
         return np.zeros((0, 4), np.float32)
@@ -204,8 +247,9 @@ def scale_boxes(boxes, ratio: float, pad_x: float, pad_y: float,
     result[:, [0, 2]] -= pad_x
     result[:, [1, 3]] -= pad_y
     result /= max(ratio, 1e-9)
-    result[:, [0, 2]] = result[:, [0, 2]].clip(0, orig_w)
-    result[:, [1, 3]] = result[:, [1, 3]].clip(0, orig_h)
+    if clip:
+        result[:, [0, 2]] = result[:, [0, 2]].clip(0, orig_w)
+        result[:, [1, 3]] = result[:, [1, 3]].clip(0, orig_h)
     return result
 
 
@@ -218,8 +262,21 @@ def postprocess(output, ratio: float, pad_x: float, pad_y: float,
     boxes, scores, class_ids = decode_output(output, conf_threshold, num_classes)
     if len(boxes) == 0:
         return []
-    boxes = scale_boxes(boxes, ratio, pad_x, pad_y, orig_w, orig_h)
-    keep = class_aware_nms(boxes, scores, class_ids, iou_threshold)
+    if not _plausible_scores(scores):
+        # Güven 0..1 dışındaysa çıktı düzeni beklediğimiz gibi değil (örneğin
+        # NMS'i modele gömen 'end2end' dışa aktarımı). Uydurma kutu üretmek
+        # yerine boş dön: kullanıcı eksik tahmini fark eder, yanlış olanı
+        # fark edemez.
+        return []
+
+    # ÖNCE NMS, SONRA kırpma. Ters sırada, resmin dışına taşan iki ayrı kutu
+    # kırpıldıktan sonra üst üste biniyor ve gerçek bir kenar tespiti
+    # bastırılıyordu: 2000x100'lük bir resimde IoU 0.02 olan iki kutu,
+    # kırpma sonrası 0.91 oluyordu.
+    unclipped = scale_boxes(boxes, ratio, pad_x, pad_y, orig_w, orig_h,
+                            clip=False)
+    keep = class_aware_nms(unclipped, scores, class_ids, iou_threshold)
+    boxes = scale_boxes(boxes, ratio, pad_x, pad_y, orig_w, orig_h, clip=True)
 
     detections: List[Detection] = []
     for index in keep:
@@ -248,11 +305,25 @@ class OnnxDetector:
         model_input = self.session.get_inputs()[0]
         self.input_name = model_input.name
 
-        detected = None
+        # Dikdörtgen girişli modeller de desteklenmeli: yükseklik ve genişlik
+        # ayrı okunur. Sadece shape[2] okunup kare varsayıldığında
+        # imgsz=[480,640] ile dışa aktarılmış her model her çağrıda
+        # "Got invalid dimensions for input" hatası veriyordu.
         shape = list(model_input.shape or [])
-        if len(shape) == 4 and isinstance(shape[2], int) and shape[2] > 0:
-            detected = int(shape[2])
-        self.size = int(size or detected or 640)
+        detected_h = detected_w = None
+        if len(shape) == 4:
+            if isinstance(shape[2], int) and shape[2] > 0:
+                detected_h = int(shape[2])
+            if isinstance(shape[3], int) and shape[3] > 0:
+                detected_w = int(shape[3])
+
+        if size is not None:
+            self.input_shape = (int(size), int(size))
+        else:
+            fallback = detected_h or detected_w or 640
+            self.input_shape = (detected_h or fallback, detected_w or fallback)
+        # Geriye dönük uyumluluk: tek sayı bekleyen kod `size` okumaya devam eder
+        self.size = int(self.input_shape[0])
 
         self.class_names: List[str] = self._read_class_names()
 
@@ -282,7 +353,7 @@ class OnnxDetector:
                 iou_threshold: float = 0.45) -> List[Detection]:
         """(H, W, 3) uint8 RGB dizi -> tespit listesi."""
         height, width = image.shape[:2]
-        canvas, ratio, pad_x, pad_y = letterbox(image, self.size)
+        canvas, ratio, pad_x, pad_y = letterbox(image, self.input_shape)
         blob = canvas.astype(np.float32) / 255.0
         blob = np.transpose(blob, (2, 0, 1))[None]
         outputs = self.session.run(None, {self.input_name: blob})

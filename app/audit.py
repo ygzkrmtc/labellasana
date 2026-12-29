@@ -61,7 +61,8 @@ def audit(image_paths: Sequence[str], label_dir: str,
     class_count = len(class_names)
     per_class = {}
     referenced_labels = set()
-    unlabeled = 0
+    background = 0        # boş .txt var: bakıldı, nesne yok
+    untouched = 0         # .txt hiç yok: henüz etiketlenmedi
 
     for image_path in image_paths:
         txt = yolo_io.find_existing_label(image_path, label_dir)
@@ -70,7 +71,15 @@ def audit(image_paths: Sequence[str], label_dir: str,
         rows = yolo_io.load_raw(txt) if txt else []
 
         if not rows:
-            unlabeled += 1
+            # Boş .txt ile hiç .txt olmaması AYNI ŞEY DEĞİLDİR: ilki "bu resme
+            # bakıldı, nesne yok" demektir (YOLO'da geçerli bir arka plan
+            # örneği), ikincisi "bu resme henüz dokunulmadı". İkisini aynı
+            # kefeye koymak, denetimi tam da ayırt etmesi gereken yerde kör
+            # bırakıyordu.
+            if txt:
+                background += 1
+            else:
+                untouched += 1
             continue
 
         for index, (class_id, xc, yc, w, h) in enumerate(rows):
@@ -125,11 +134,18 @@ def audit(image_paths: Sequence[str], label_dir: str,
                         image_path, j))
 
     # -------------------------------------------------- veri seti geneli
-    if unlabeled:
+    if untouched:
         findings.append(Finding(
-            INFO, "etiketsiz-resim",
-            f"{unlabeled} resimde hiç kutu yok. Bunlar arka plan örneği sayılır; "
-            f"kasıtlı değilse etiketlemeyi tamamlayın."))
+            WARNING, "etiketlenmemis-resim",
+            f"{untouched} resim henüz hiç açılmamış (etiket dosyası yok). "
+            f"Bunlar eğitime arka plan olarak girer; kasıtlı değilse "
+            f"etiketlemeyi tamamlayın."))
+    if background:
+        findings.append(Finding(
+            INFO, "arka-plan-resmi",
+            f"{background} resim boş etiket dosyasıyla kaydedilmiş: "
+            f"'bakıldı, nesne yok' demektir ve arka plan örneği olarak "
+            f"eğitime katkı sağlar."))
 
     orphans = _orphan_label_files(label_dir, referenced_labels)
     if orphans:

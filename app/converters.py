@@ -65,31 +65,51 @@ def export_coco(image_paths: Sequence[str], label_dir: str,
         "categories": [{"id": index + 1, "name": name, "supercategory": "none"}
                        for index, name in enumerate(class_names)],
     }
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as handle:
-        json.dump(document, handle, ensure_ascii=False, indent=2)
+    yolo_io._atomic_write(out_path, json.dumps(document, ensure_ascii=False,
+                                               indent=2))
     return {"images": len(images), "annotations": len(annotations),
             "categories": len(class_names), "path": out_path}
 
 
-def import_coco(json_path: str, out_label_dir: str) -> dict:
+def import_coco(json_path: str, out_label_dir: str,
+                class_names: Sequence[str] = ()) -> dict:
     """
     COCO JSON'u YOLO .txt dosyalarına çevirir.
 
-    Dönüş: {"class_names": [...], "images": n, "annotations": n, "skipped": n}
-    Sınıf sırası COCO kategori kimliklerine göre belirlenir, böylece kimlikler
-    kararlıdır ve classes.txt ile hizalı kalır.
+    Dönüş: {"class_names": [...], "images": n, "annotations": n, "skipped": n,
+            "collisions": [...]}
+
+    `class_names` verilirse MEVCUT KİMLİKLER KORUNUR: gelen kategoriler ada
+    göre eşleştirilir, yeni adlar listenin sonuna eklenir. Bu olmadan
+    classes.txt gelen dosyanın sırasıyla eziliyordu; diskteki etiket dosyaları
+    bit bit aynı kalıp başka sınıfları göstermeye başlıyordu — kullanıcının
+    fark etmesi neredeyse imkânsız bir bozulma. (import_voc bunu zaten doğru
+    yapıyordu; eksik olan buydu.)
     """
     with open(json_path, "r", encoding="utf-8") as handle:
         document = json.load(handle)
 
+    names = list(class_names)
+    index_of = {name: i for i, name in enumerate(names)}
+
     categories = sorted(document.get("categories", []),
                         key=lambda c: c.get("id", 0))
-    class_names = [str(c.get("name", f"class_{i}"))
-                   for i, c in enumerate(categories)]
-    category_to_index = {c.get("id"): index for index, c in enumerate(categories)}
+    category_to_index = {}
+    for order, category in enumerate(categories):
+        name = str(category.get("name", f"class_{order}"))
+        if name not in index_of:
+            index_of[name] = len(names)
+            names.append(name)
+        category_to_index[category.get("id")] = index_of[name]
+    class_names_out = names
 
-    images = {img["id"]: img for img in document.get("images", [])}
+    images = {}
+    for image in document.get("images", []):
+        image_id = image.get("id")
+        if image_id is None:          # kimliksiz kayıt tüm içe aktarmayı düşürüyordu
+            continue
+        images[image_id] = image
+
     per_image: Dict[int, List[str]] = {}
     skipped = 0
 
@@ -109,30 +129,59 @@ def import_coco(json_path: str, out_label_dir: str) -> dict:
             skipped += 1
             continue
 
-        x, y, box_w, box_h = (float(v) for v in bbox[:4])
+        try:
+            x, y, box_w, box_h = (float(v) for v in bbox[:4])
+        except (TypeError, ValueError):
+            skipped += 1
+            continue
         if box_w <= 0 or box_h <= 0:
             skipped += 1
             continue
         xc, yc, nw, nh = yolo_io.to_yolo(x, y, x + box_w, y + box_h,
                                          int(width), int(height))
+        # Kare dışındaki kutu kırpıldıktan sonra sıfır alanlı kalabilir;
+        # yazılırsa eğitime giden dosyada dejenere bir satır olur.
+        if nw <= 0 or nh <= 0:
+            skipped += 1
+            continue
         per_image.setdefault(image["id"], []).append(
             f"{index} {xc:.6f} {yc:.6f} {nw:.6f} {nh:.6f}")
 
     os.makedirs(out_label_dir, exist_ok=True)
-    for image_id, image in images.items():
-        stem = os.path.splitext(os.path.basename(image.get("file_name", "")))[0]
+    written, collisions = _write_label_files(
+        out_label_dir,
+        [(os.path.basename(image.get("file_name", "")), per_image.get(image_id, []))
+         for image_id, image in images.items()])
+
+    yolo_io.save_classes(os.path.join(out_label_dir, "classes.txt"), class_names_out)
+    return {"class_names": class_names_out, "images": written,
+            "annotations": sum(len(v) for v in per_image.values()),
+            "skipped": skipped, "collisions": collisions}
+
+
+def _write_label_files(out_label_dir: str, items) -> tuple:
+    """
+    (dosya_adı, satırlar) çiftlerini .txt olarak yazar.
+
+    'resim.jpg' ve 'resim.png' aynı 'resim.txt' dosyasına denk gelir. Eskiden
+    ikincisi birincisini sessizce eziyor, özet ise ikisini de içe aktarılmış
+    sayıyordu. Artık ilki yazılır, çakışanlar rapor edilir ve çağıran taraf
+    kullanıcıyı uyarabilir.
+    Dönüş: (yazılan_dosya_sayısı, [çakışan_dosya_adları])
+    """
+    seen = {}
+    collisions = []
+    for file_name, lines in items:
+        stem = os.path.splitext(file_name)[0]
         if not stem:
             continue
-        lines = per_image.get(image_id, [])
-        with open(os.path.join(out_label_dir, stem + ".txt"), "w",
-                  encoding="utf-8", newline="\n") as handle:
-            if lines:
-                handle.write("\n".join(lines) + "\n")
-
-    yolo_io.save_classes(os.path.join(out_label_dir, "classes.txt"), class_names)
-    return {"class_names": class_names, "images": len(images),
-            "annotations": sum(len(v) for v in per_image.values()),
-            "skipped": skipped}
+        if stem in seen:
+            collisions.append(file_name)
+            continue
+        seen[stem] = True
+        yolo_io._atomic_write(os.path.join(out_label_dir, stem + ".txt"),
+                              ("\n".join(lines) + "\n") if lines else "")
+    return len(seen), collisions
 
 
 # ==================================================================== VOC
@@ -143,6 +192,8 @@ def export_voc(image_paths: Sequence[str], label_dir: str,
     os.makedirs(out_dir, exist_ok=True)
     written = 0
     boxes = 0
+    seen_stems = {}
+    collisions = []
 
     for image_path in image_paths:
         width, height = size_of(image_path)
@@ -171,18 +222,34 @@ def export_voc(image_paths: Sequence[str], label_dir: str,
             ET.SubElement(obj, "truncated").text = "0"
             ET.SubElement(obj, "difficult").text = "0"
             box = ET.SubElement(obj, "bndbox")
+            # VOC 1 TABANLI ve KAPSAYICIDIR: [x1, x2) piksel aralığı
+            # xmin = x1+1, xmax = x2 olarak yazılır (kapsayıcı genişlik
+            # xmax-xmin+1 = x2-x1). xmax'e de 1 eklemek her kutuyu bir piksel
+            # büyütüyor ve tam kadraj kutusunda xmax'i resim genişliğinin
+            # dışına taşıyordu (640 px resimde xmax=641). Uygulama kendi
+            # okurken dörtten de 1 çıkardığı için hata içeride görünmüyor,
+            # sadece dosyayı alan diğer ekipte ortaya çıkıyordu.
             ET.SubElement(box, "xmin").text = str(int(round(x1)) + 1)
             ET.SubElement(box, "ymin").text = str(int(round(y1)) + 1)
-            ET.SubElement(box, "xmax").text = str(int(round(x2)) + 1)
-            ET.SubElement(box, "ymax").text = str(int(round(y2)) + 1)
+            ET.SubElement(box, "xmax").text = str(max(int(round(x2)),
+                                                      int(round(x1)) + 1))
+            ET.SubElement(box, "ymax").text = str(max(int(round(y2)),
+                                                      int(round(y1)) + 1))
             boxes += 1
 
         stem = os.path.splitext(os.path.basename(image_path))[0]
+        # 'kare.jpg' ve 'kare.png' aynı 'kare.xml' dosyasına denk gelir;
+        # ikincisi birincisini eziyor ama özet ikisini de yazılmış sayıyordu.
+        if stem in seen_stems:
+            collisions.append(os.path.basename(image_path))
+            continue
+        seen_stems[stem] = True
         ET.ElementTree(root).write(os.path.join(out_dir, stem + ".xml"),
                                    encoding="utf-8", xml_declaration=True)
         written += 1
 
-    return {"files": written, "boxes": boxes, "path": out_dir}
+    return {"files": written, "boxes": boxes, "path": out_dir,
+            "collisions": collisions}
 
 
 def import_voc(xml_dir: str, out_label_dir: str,
@@ -231,10 +298,11 @@ def import_voc(xml_dir: str, out_label_dir: str,
                 index_of[name] = len(names)
                 names.append(name)
             try:
+                # VOC kapsayıcı 1 tabanlı -> yarı açık 0 tabanlı piksel
                 x1 = float(box.find("xmin").text) - 1
                 y1 = float(box.find("ymin").text) - 1
-                x2 = float(box.find("xmax").text) - 1
-                y2 = float(box.find("ymax").text) - 1
+                x2 = float(box.find("xmax").text)
+                y2 = float(box.find("ymax").text)
             except (AttributeError, TypeError, ValueError):
                 continue
             if x2 <= x1 or y2 <= y1:
@@ -244,10 +312,8 @@ def import_voc(xml_dir: str, out_label_dir: str,
             boxes += 1
 
         stem = os.path.splitext(filename)[0]
-        with open(os.path.join(out_label_dir, stem + ".txt"), "w",
-                  encoding="utf-8", newline="\n") as handle:
-            if lines:
-                handle.write("\n".join(lines) + "\n")
+        yolo_io._atomic_write(os.path.join(out_label_dir, stem + ".txt"),
+                              ("\n".join(lines) + "\n") if lines else "")
         files += 1
 
     yolo_io.save_classes(os.path.join(out_label_dir, "classes.txt"), names)

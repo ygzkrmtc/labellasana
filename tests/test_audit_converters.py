@@ -82,9 +82,36 @@ class TestAudit(AuditBase):
         findings = audit.audit(self.images, self.labels, ["a"])
         self.assertIn("kenara-yapışık", self.categories(findings))
 
-    def test_unlabeled_images_reported(self):
+    def test_untouched_images_reported(self):
+        """Hiç etiket dosyası olmayan resim: henüz işlenmemiş demektir."""
         findings = audit.audit(self.images, self.labels, ["a"])
-        self.assertIn("etiketsiz-resim", self.categories(findings))
+        self.assertIn("etiketlenmemis-resim", self.categories(findings))
+
+    def test_background_image_is_not_confused_with_untouched(self):
+        """
+        Boş .txt ile hiç .txt olmaması aynı şey değildir.
+
+        İlki 'bakıldı, nesne yok' (geçerli bir arka plan örneği), ikincisi
+        'henüz dokunulmadı'. Denetim bunları ayırmazsa, tam da ayırt etmesi
+        gereken yerde kör kalır.
+        """
+        # img0 için boş bir .txt yaz: bakılmış ama nesne yok
+        open(os.path.join(self.labels, "img0.txt"), "w").close()
+        findings = audit.audit(self.images, self.labels, ["a"])
+        categories = self.categories(findings)
+        self.assertIn("arka-plan-resmi", categories)
+        texts = " ".join(f.message for f in findings)
+        self.assertIn("1 resim boş etiket dosyasıyla", texts)
+        # Kalan resimler hâlâ 'etiketlenmemiş' sayılmalı
+        self.assertIn("etiketlenmemis-resim", categories)
+
+    def test_all_background_reports_no_untouched(self):
+        for name in ("img0", "img1", "img2"):
+            path = os.path.join(self.labels, name + ".txt")
+            if os.path.isdir(self.labels):
+                open(path, "w").close()
+        findings = audit.audit(self.images, self.labels, ["a"])
+        self.assertNotIn("etiketlenmemis-resim", self.categories(findings))
 
     def test_orphan_label_reported(self):
         write_label(os.path.join(self.labels, "hayalet.txt"), [(0, 0.5, 0.5, 0.2, 0.2)])

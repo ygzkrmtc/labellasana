@@ -52,24 +52,61 @@ def stratified_split(items: Sequence[Tuple[str, tuple]],
 
     result: Dict[str, List[str]] = {name: [] for name in SPLITS}
     rng = random.Random(seed)
+    ratio_of = {"train": train_r, "val": val_r, "test": test_r}
+
+    # Oranlar katman katman BAĞIMSIZ yuvarlanırsa küçük katmanlar doğrulamaya
+    # hiç pay vermez ve artık hep teste düşer: 10 sınıf x 2 resim, %70/20/10
+    # istendiğinde train 10 / val 0 / test 10 çıkıyordu. data.yaml boş bir
+    # val klasörünü gösterdiği için model doğrulamasız eğitiliyor ve bu ancak
+    # eğitim bittiğinde fark ediliyordu.
+    #
+    # Çözüm: kümülatif hedef takibi. Her katmanda "şimdiye kadar bu bölmeye
+    # kaç resim düşmeliydi" ile "kaç tane verdik" farkı kadar pay verilir;
+    # böylece küsuratlar katmanlar boyunca birikir ve toplam oran tutar.
+    cumulative = 0
+    allocated = {name: 0 for name in SPLITS}
 
     # Grupları deterministik sırada gez ki sonuç işletim sisteminden bağımsız olsun
     for signature in sorted(groups, key=lambda s: (len(s), s)):
         paths = sorted(groups[signature])
         rng.shuffle(paths)
         n = len(paths)
-        n_train = min(int(round(n * train_r)), n)
-        n_val = min(int(round(n * val_r)), n - n_train)
-        n_test = n - n_train - n_val
-        if test_r <= 0 and n_test > 0:        # test istenmiyorsa artığı doğrulamaya ver
-            n_val += n_test
-            n_test = 0
-        if val_r <= 0 and n_val > 0:
-            n_train += n_val
-            n_val = 0
-        result["train"].extend(paths[:n_train])
-        result["val"].extend(paths[n_train:n_train + n_val])
-        result["test"].extend(paths[n_train + n_val:])
+        cumulative += n
+
+        counts = {name: max(0, int(round(cumulative * ratio_of[name]))
+                            - allocated[name])
+                  for name in SPLITS}
+
+        # Yuvarlama toplamı n'den saptırabilir; farkı oranı en büyük olandan
+        # alıp en büyük olana vererek kapat.
+        order = sorted(SPLITS, key=lambda name: ratio_of[name], reverse=True)
+        difference = n - sum(counts.values())
+        while difference > 0:
+            for name in order:
+                if difference <= 0:
+                    break
+                counts[name] += 1
+                difference -= 1
+        while difference < 0:
+            for name in reversed(order):
+                if difference >= 0:
+                    break
+                if counts[name] > 0:
+                    counts[name] -= 1
+                    difference += 1
+
+        if test_r <= 0 and counts["test"]:     # test istenmiyorsa artığı doğrulamaya ver
+            counts["val"] += counts["test"]
+            counts["test"] = 0
+        if val_r <= 0 and counts["val"]:
+            counts["train"] += counts["val"]
+            counts["val"] = 0
+
+        start = 0
+        for name in SPLITS:
+            result[name].extend(paths[start:start + counts[name]])
+            allocated[name] += counts[name]
+            start += counts[name]
 
     for name in SPLITS:
         result[name].sort()

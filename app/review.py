@@ -13,6 +13,8 @@ import json
 import os
 from typing import Iterable, Set
 
+from . import yolo_io
+
 FILENAME = ".review.json"
 
 
@@ -43,9 +45,13 @@ def save_pending(label_dir: str, names: Iterable[str]) -> bool:
         return False
     try:
         os.makedirs(label_dir, exist_ok=True)
-        with open(_path(label_dir), "w", encoding="utf-8") as handle:
-            json.dump({"pending": sorted(set(names))}, handle,
-                      ensure_ascii=False, indent=1)
+        # Atomik yazım: yarıda kalan bir yazma onay kuyruğunu tamamen
+        # boşaltıyor, model etiketleri insan onaylı etiketlerden ayırt
+        # edilemez hâle geliyordu.
+        yolo_io._atomic_write(
+            _path(label_dir),
+            json.dumps({"pending": sorted(set(names))},
+                       ensure_ascii=False, indent=1))
         return True
     except OSError:
         return False

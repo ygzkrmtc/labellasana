@@ -225,7 +225,16 @@ def snap_box(array, x1: float, y1: float, x2: float, y2: float,
 
 
 def _strongest(profile, center: int, radius: int) -> int:
-    """Verilen indeksin ±radius komşuluğundaki en güçlü kenarın indeksi."""
+    """
+    Verilen indeksin ±radius komşuluğundaki en güçlü kenarın indeksi.
+
+    Beraberlik SON indeks lehine bozulur. Sebebi: np.gradient merkezi fark
+    alır, dolayısıyla keskin bir kenar sınırın iki yanındaki piksele EŞİT
+    büyüklük bırakır. argmax küçük indeksi seçtiği için dört kenarın dördü
+    de bir piksel yukarı-sola kayıyordu; kutu doğru boyda ama bir piksel
+    ötelenmiş çıkıyor, sağ ve alt kenarlar nesnenin son sütun/satırını
+    kesiyordu. Son indeks, yarı açık [x1, x2) kutu tanımıyla uyuşan taraftır.
+    """
     length = len(profile)
     if length == 0:
         return max(0, center)
@@ -237,4 +246,5 @@ def _strongest(profile, center: int, radius: int) -> int:
     window = profile[low:high]
     if float(window.max()) <= 0.0:
         return center
-    return low + int(np.argmax(window))
+    # Tersten argmax = beraberlikte en büyük indeks
+    return low + (len(window) - 1 - int(np.argmax(window[::-1])))

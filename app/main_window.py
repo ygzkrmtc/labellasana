@@ -1300,15 +1300,35 @@ class MainWindow(QMainWindow):
         count = self.canvas.box_count()
         if count == 0:
             return
-        reply = QMessageBox.question(
-            self, "Tüm kutuları sil",
-            f"Bu resimdeki {count} kutunun tamamı silinsin mi? "
-            f"(Ctrl+Z ile geri alınabilir)",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if reply == QMessageBox.Yes and self.canvas.clear_boxes():
+        locked = self.canvas.locked_count()
+        # Kilitli kutular varsayılan olarak korunur; silinmeleri ayrı bir
+        # karardır ve kullanıcıya sorulur. Eskiden sessizce gidiyorlardı.
+        if locked:
+            question = (f"Bu resimdeki {count} kutudan {count - locked} tanesi "
+                        f"silinecek.<br><b>{locked} kilitli kutu korunacak.</b>"
+                        f"<br><br>Kilitliler de silinsin mi?")
+            reply = QMessageBox.question(
+                self, "Tüm kutuları sil", question,
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.No)
+            if reply == QMessageBox.Cancel:
+                return
+            include_locked = reply == QMessageBox.Yes
+        else:
+            reply = QMessageBox.question(
+                self, "Tüm kutuları sil",
+                f"Bu resimdeki {count} kutunun tamamı silinsin mi? "
+                f"(Ctrl+Z ile geri alınabilir)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+            include_locked = False
+
+        removed = count - (0 if include_locked else locked)
+        if self.canvas.clear_boxes(include_locked=include_locked):
             self._update_box_list()
             self._refresh_notice()
-            self.status.showMessage(f"{count} kutu silindi.", 3000)
+            self.status.showMessage(f"{removed} kutu silindi.", 3000)
 
     def select_all_boxes(self):
         count = self.canvas.select_all()
@@ -1555,16 +1575,28 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(
                 self, "İçe aktar",
                 f"Etiketler '{self.label_dir}' klasörüne yazılacak ve aynı adlı "
-                f"mevcut .txt dosyaları üzerine yazılacak. Devam edilsin mi?",
+                f"mevcut .txt dosyaları üzerine yazılacak.<br><br>"
+                f"Mevcut sınıflarınız korunur; dosyadaki yeni sınıflar listenin "
+                f"sonuna eklenir. Devam edilsin mi?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
-            result = converters.import_coco(path, self.label_dir)
-        except (OSError, ValueError) as exc:
+            # Mevcut sınıf listesi veriliyor: aksi hâlde classes.txt gelen
+            # dosyanın sırasıyla eziliyor ve diskteki bütün etiketler sessizce
+            # başka sınıfları göstermeye başlıyordu.
+            result = converters.import_coco(path, self.label_dir,
+                                            self.classes.names())
+        except (OSError, ValueError, KeyError) as exc:
             QMessageBox.critical(self, "Okunamadı", f"COCO dosyası okunamadı:\n{exc}")
             return
-        self._after_import(result, f"{result['annotations']} kutu içe aktarıldı "
-                                   f"({result['skipped']} satır atlandı).")
+        message = (f"{result['annotations']} kutu içe aktarıldı "
+                   f"({result['skipped']} satır atlandı).")
+        if result.get("collisions"):
+            message += ("\n\nUYARI: adı yalnızca uzantıda farklılaşan "
+                        f"{len(result['collisions'])} dosya aynı .txt'ye denk "
+                        f"geldi ve atlandı: "
+                        + ", ".join(result["collisions"][:5]))
+        self._after_import(result, message)
 
     def export_voc(self):
         if not self._dataset_ready():
@@ -1944,11 +1976,20 @@ class MainWindow(QMainWindow):
         self._model_path = path
         names = self._detector.class_names
         if not silent:
+            # Sınıf adları yoksa çıktı düzeni kesin bilinemez; kullanıcı bunu
+            # bilmeli, yoksa yanlış yorumlanmış skorları doğru sanabilir.
+            warning = ("" if names else
+                       "<br><br><span style='color:#ef6c00;'><b>Dikkat:</b> bu "
+                       "model sınıf adlarını taşımıyor. Çıktı düzeni "
+                       "doğrulanamadığı için güven değerleri yanlış "
+                       "yorumlanabilir. Mümkünse modeli <code>ultralytics</code> "
+                       "ile yeniden dışa aktarın; adları kendisi yazar.</span>")
             QMessageBox.information(
                 self, "Model yüklendi",
                 f"<b>{os.path.basename(path)}</b><br>"
                 f"Giriş boyutu: {self._detector.size}×{self._detector.size}<br>"
-                f"Sınıflar: {', '.join(names) if names else '(model adları taşımıyor)'}")
+                f"Sınıflar: {', '.join(names) if names else '(model adları taşımıyor)'}"
+                + warning)
         self.status.showMessage(f"Model: {os.path.basename(path)}", 6000)
         return True
 

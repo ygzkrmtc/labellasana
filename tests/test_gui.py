@@ -24,7 +24,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
-    from PyQt5.QtCore import QRectF, Qt
+    from PyQt5.QtCore import QPointF, QRectF, Qt
     from PyQt5.QtGui import QColor, QImage, QPainter
     from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
     HAS_QT = True
@@ -878,6 +878,251 @@ class TestReviewQueue(GuiTestCase):
         self.window._select_row(0)
         self.window.confirm_review()
         self.assertNotIn("img0.png", self.window._pending_review)
+
+
+class TestHandleHitTesting(GuiTestCase):
+    """
+    Bildirilen en ağır hata: ekranda küçük görünen bir kutuyu sürüklemek onu
+    yok ediyordu.
+
+    Sebep: tutamak alanları sabit ekran boyutundaydı ve 'noktayı içeren İLK
+    tutamak' döndürülüyordu. Kutu yeterince küçük görününce sekiz tutamak
+    alanı kutunun tamamını kaplıyor, sözlük sırası gereği her nokta 'sol üst
+    köşe' çıkıyor ve taşıma hareketi boyutlandırmaya dönüşüyordu: kutu 3x3'e
+    çöküyor, üstüne 'kaydedilmedi' işareti konuyordu.
+
+    4000 px'lik bir resmi ekrana sığdırıp küçük bir nesne etiketlemek tam da
+    bu profildir, yani hata istisnai değil tipik kullanımda ortaya çıkıyordu.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")
+
+    def box_at_scale(self, size, scale):
+        box = self.add_box(100, 100, 100 + size, 100 + size, 0)
+        box.setSelected(True)
+        box.set_view_scale(scale)
+        return box
+
+    def centre_of(self, box):
+        rect = box.rect()
+        return QPointF((rect.left() + rect.right()) / 2.0,
+                       (rect.top() + rect.bottom()) / 2.0)
+
+    def test_centre_of_a_tiny_box_means_move_not_resize(self):
+        for size, scale in ((40, 0.2), (10, 1.0), (4, 2.0), (200, 0.05)):
+            box = self.box_at_scale(size, scale)
+            handle = box.handle_at(self.centre_of(box))
+            self.assertIsNone(
+                handle,
+                f"{size}px kutu {scale}x ölçekte: merkez taşıma olmalı, "
+                f"tutamak {handle} döndü")
+            self.window.canvas.remove_box(box)
+
+    def test_corners_resolve_to_their_own_handle(self):
+        box = self.box_at_scale(60, 0.3)
+        rect = box.rect()
+        expected = {
+            (rect.left(), rect.top()): box.TL,
+            (rect.right(), rect.top()): box.TR,
+            (rect.left(), rect.bottom()): box.BL,
+            (rect.right(), rect.bottom()): box.BR,
+        }
+        for (x, y), want in expected.items():
+            got = box.handle_at(QPointF(x, y))
+            self.assertEqual(got, want,
+                             f"({x},{y}) için {want} beklendi, {got} geldi")
+
+    def test_dragging_a_small_box_preserves_its_size(self):
+        box = self.box_at_scale(40, 0.2)
+        before = box.rect()
+        # Sürüklemenin kendisi: merkeze bas, hareket ettir
+        handle = box.handle_at(self.centre_of(box))
+        moved = box._clamp_moved(QRectF(before).translated(25, 25)) \
+            if handle is None else box._resized(QRectF(before),
+                                                QPointF(25, 25), handle)
+        self.assertAlmostEqual(moved.width(), before.width(), places=3)
+        self.assertAlmostEqual(moved.height(), before.height(), places=3)
+
+    def test_large_box_handles_still_work(self):
+        box = self.box_at_scale(400, 1.0)
+        rect = box.rect()
+        self.assertEqual(box.handle_at(QPointF(rect.left(), rect.top())), box.TL)
+        self.assertIsNone(box.handle_at(self.centre_of(box)))
+
+    def test_locked_box_reports_no_handles(self):
+        box = self.box_at_scale(400, 1.0)
+        box.locked = True
+        rect = box.rect()
+        self.assertIsNone(box.handle_at(QPointF(rect.left(), rect.top())))
+
+
+class TestResizeStaysInsideImage(GuiTestCase):
+    """
+    Hata: en küçük boy düzeltmesi resme kırpmadan SONRA uygulanıyordu, bu
+    yüzden kenara yaslanmış dar bir kutuyu genişletmek onu resmin dışına
+    itiyordu. Kaydederken koordinat yeniden kırpıldığı için kullanıcı
+    ekranda 3 px'lik bir kutu görüyor, dosyaya 1 px'lik kutu yazılıyordu.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")
+        self.width, self.height = self.window.canvas.image_size()
+
+    def assert_inside(self, rect):
+        image = self.window.canvas.image_rect()
+        self.assertGreaterEqual(rect.left(), image.left() - 1e-6)
+        self.assertGreaterEqual(rect.top(), image.top() - 1e-6)
+        self.assertLessEqual(rect.right(), image.right() + 1e-6)
+        self.assertLessEqual(rect.bottom(), image.bottom() + 1e-6)
+
+    def test_narrow_box_on_right_edge_stays_inside(self):
+        box = self.add_box(self.width - 1, 50, self.width, 90, 0)
+        result = box._resized(box.rect(), QPointF(20, 0), box.MR)
+        self.assert_inside(result)
+
+    def test_short_box_on_bottom_edge_stays_inside(self):
+        box = self.add_box(50, self.height - 1, 90, self.height, 0)
+        result = box._resized(box.rect(), QPointF(0, 20), box.BC)
+        self.assert_inside(result)
+
+    def test_narrow_box_on_left_edge_stays_inside(self):
+        box = self.add_box(0, 50, 1, 90, 0)
+        result = box._resized(box.rect(), QPointF(-20, 0), box.ML)
+        self.assert_inside(result)
+
+    def test_every_handle_keeps_the_box_inside(self):
+        box = self.add_box(0, 0, 2, 2, 0)
+        for handle in (box.TL, box.TC, box.TR, box.ML,
+                       box.MR, box.BL, box.BC, box.BR):
+            for delta in (QPointF(-50, -50), QPointF(50, 50),
+                          QPointF(-50, 50), QPointF(50, -50)):
+                self.assert_inside(box._resized(box.rect(), delta, handle))
+
+
+class TestClickDoesNotModify(GuiTestCase):
+    """
+    Hata: her fare basışı sürükleme sayılıyordu, dolayısıyla bir kutuya
+    yalnızca BAKMAK için tıklamak resmi 'değişmiş' işaretliyordu. Sonuç:
+    başlıkta yıldız, her geçişte 'kaydedilsin mi?' sorusu ve bakılan her
+    resim için .backup klasörüne aynı içeriğin tekrar tekrar yazılması.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")
+
+    def press_release(self, box):
+        """Hareketsiz bir tıklama: bas, hiç kıpırdatma, bırak."""
+        box._drag_mode = "move"
+        box._undo_pushed = False
+        box.mouseReleaseEvent(_FakeMouseEvent())
+
+    def test_selecting_a_box_does_not_mark_dirty(self):
+        box = self.add_box(20, 20, 80, 80, 0)
+        self.window.canvas.set_dirty(False)
+        self.press_release(box)
+        self.assertFalse(self.window.canvas.is_dirty(),
+                         "sadece seçmek resmi değiştirmiş saymamalı")
+
+    def test_actual_drag_does_mark_dirty(self):
+        box = self.add_box(20, 20, 80, 80, 0)
+        self.window.canvas.set_dirty(False)
+        box._drag_mode = "move"
+        box._undo_pushed = True            # ilk fare hareketinde olur
+        box.mouseReleaseEvent(_FakeMouseEvent())
+        self.assertTrue(self.window.canvas.is_dirty())
+
+
+class _FakeMouseEvent:
+    def accept(self):
+        pass
+
+
+class TestLockedBoxesSurviveBulkDelete(GuiTestCase):
+    """
+    Hata: 'tüm kutuları sil' ve inceleme reddi kilitli kutuları da siliyordu.
+    Kilidin amacı tam da toplu işlemlerden muaf tutmaktır.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")
+
+    def test_clear_boxes_keeps_locked_by_default(self):
+        free = self.add_box(10, 10, 50, 50, 0)
+        locked = self.add_box(60, 60, 100, 100, 0)
+        locked.locked = True
+        self.window.canvas.clear_boxes()
+        remaining = self.window.canvas.boxes()
+        self.assertEqual(len(remaining), 1)
+        self.assertIs(remaining[0], locked)
+        self.assertNotIn(free, remaining)
+
+    def test_clear_boxes_can_include_locked_when_asked(self):
+        self.add_box(10, 10, 50, 50, 0)
+        locked = self.add_box(60, 60, 100, 100, 0)
+        locked.locked = True
+        self.window.canvas.clear_boxes(include_locked=True)
+        self.assertEqual(self.window.canvas.box_count(), 0)
+
+    def test_locked_count_is_reported(self):
+        self.add_box(10, 10, 50, 50, 0)
+        locked = self.add_box(60, 60, 100, 100, 0)
+        locked.locked = True
+        self.assertEqual(self.window.canvas.locked_count(), 1)
+
+
+class TestZoomStaysWithinLimits(GuiTestCase):
+    """
+    Hata: fitInView ölçek sınırlarını tanımıyordu. Çok küçük bir resim
+    sığdırılınca ölçek üst sınırın üstüne çıkıyor, sonraki 'yakınlaştır'
+    isteği sınıra çekildiği için UZAKLAŞTIRIYORDU.
+    """
+
+    def test_fit_never_exceeds_max_scale(self):
+        tiny = os.path.join(self.dir, "ufak.png")
+        make_image(tiny, width=5, height=5, with_rectangle=False)
+        self.window.load_folder(self.dir)
+        canvas = self.window.canvas
+        canvas.fit_to_window()
+        self.assertLessEqual(canvas.current_scale(), canvas.MAX_SCALE + 1e-6)
+
+    def test_zoom_in_after_fit_increases_scale(self):
+        tiny = os.path.join(self.dir, "ufak.png")
+        make_image(tiny, width=5, height=5, with_rectangle=False)
+        self.window.load_folder(self.dir)
+        canvas = self.window.canvas
+        canvas.fit_to_window()
+        before = canvas.current_scale()
+        canvas.zoom_by(1.25)
+        self.assertGreaterEqual(canvas.current_scale(), before - 1e-6,
+                                "yakınlaştırma uzaklaştırmamalı")
+
+
+class TestProposalsAreUndoable(GuiTestCase):
+    """Hata: Esc'e yanlışlıkla basmak bir tahmin turunu geri alınamaz siliyordu."""
+
+    def setUp(self):
+        super().setUp()
+        self.open_folder()
+        self.add_class("aku")
+
+    def test_discarding_proposals_can_be_undone(self):
+        canvas = self.window.canvas
+        canvas.add_proposals([(0, 10, 10, 50, 50, 0.9), (0, 60, 60, 100, 100, 0.8)])
+        self.assertEqual(len(canvas.proposals()), 2)
+        canvas.discard_proposals()
+        self.assertEqual(len(canvas.proposals()), 0)
+        canvas.undo()
+        self.assertEqual(len(canvas.proposals()), 2,
+                         "silinen öneriler Ctrl+Z ile geri gelmeli")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,10 @@ Tüm koordinatlar resim genişliğine/yüksekliğine bölünerek 0-1 aralığın
 normalize edilir. Satır başına bir kutu, ondalık ayırıcı nokta.
 """
 
+import math
 import os
+import re
+import tempfile
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".jfif")
@@ -109,7 +112,6 @@ def save_labels(txt_path: str, boxes: Sequence[PixelBox],
     Kutuları YOLO formatında yazar. Kutu yoksa boş dosya yazılır; bu, resmin
     'arka plan örneği olarak gözden geçirildiği' anlamına gelir (YOLO standardı).
     """
-    os.makedirs(os.path.dirname(os.path.abspath(txt_path)) or ".", exist_ok=True)
     lines = []
     for class_id, x1, y1, x2, y2 in boxes:
         xc, yc, w, h = to_yolo(x1, y1, x2, y2, img_w, img_h)
@@ -117,9 +119,8 @@ def save_labels(txt_path: str, boxes: Sequence[PixelBox],
             continue  # dejenere kutuyu yazma
         lines.append(f"{int(class_id)} {xc:.{decimals}f} {yc:.{decimals}f} "
                      f"{w:.{decimals}f} {h:.{decimals}f}")
-    with open(txt_path, "w", encoding="utf-8", newline="\n") as f:
-        if lines:
-            f.write("\n".join(lines) + "\n")
+    # Atomik yazım: yazma yarıda kalırsa eski etiketler yerinde kalır.
+    _atomic_write(txt_path, ("\n".join(lines) + "\n") if lines else "")
 
 
 def load_raw(txt_path: str) -> List[Tuple[int, float, float, float, float]]:
@@ -151,6 +152,11 @@ def load_raw(txt_path: str) -> List[Tuple[int, float, float, float, float]]:
             continue
         if cid < 0 or w <= 0 or h <= 0:
             continue
+        # NaN her karşılaştırmada False döndürür, dolayısıyla üstteki guard onu
+        # geçirir. Geçerse de bir kayıt turundan sonra tam ekran kutuya dönüşür
+        # (max(0, nan) -> 0, min(w, nan) -> w). Bu yüzden ayrıca eleniyor.
+        if not all(math.isfinite(v) for v in (xc, yc, w, h)):
+            continue
         rows.append((cid, xc, yc, w, h))
     return rows
 
@@ -169,6 +175,29 @@ def load_labels(txt_path: str, img_w: int, img_h: int) -> List[PixelBox]:
 # ---------------------------------------------------------------- yedekleme
 BACKUP_DIRNAME = ".backup"
 
+# Yedek adı: <stem>.<YYYYAAGG-SSDDSS-mmm>.txt
+#
+# Eşleşme neden desenle yapılıyor: eskiden "stem ile başlıyor mu" diye
+# bakılıyordu. 'scan.jpg' ile 'scan.2.jpg' bir arada olduğunda
+# 'scan.2.<damga>.txt' dosyası 'scan.' ile de başladığı için ikisinin
+# yedekleri birbirine karışıyordu — rotasyon yanlış dosyayı siliyor, "yedekten
+# geri yükle" başka resmin kutularını açıyordu. Desen, damganın kendisini
+# zorunlu kıldığı için 'scan.2....' artık 'scan' ile eşleşmez.
+# Damga: YYYYAAGG-SSDDSS, isteğe bağlı milisaniye ve çakışma eki (-NNN -NNN).
+_STAMP = r"\d{8}-\d{6}(?:-\d{3}){0,2}"
+
+
+def _backup_pattern(stem: str):
+    return re.compile(r"^" + re.escape(stem) + r"\." + _STAMP + r"\.txt$")
+
+
+def _backup_stamp() -> str:
+    """Milisaniyeli zaman damgası: aynı saniyede art arda kayıtlar ezilmesin."""
+    import time
+    now = time.time()
+    return (time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+            + f"-{int((now % 1) * 1000):03d}")
+
 
 def backup_label(txt_path: str, keep: int = 5) -> Optional[str]:
     """
@@ -177,7 +206,6 @@ def backup_label(txt_path: str, keep: int = 5) -> Optional[str]:
     sürüm tutulur. Kayıt akışını bloklamaması için hatalar yutulur.
     """
     import shutil
-    import time
     if not txt_path or not os.path.isfile(txt_path):
         return None
     folder = os.path.dirname(os.path.abspath(txt_path))
@@ -185,14 +213,21 @@ def backup_label(txt_path: str, keep: int = 5) -> Optional[str]:
     backup_dir = os.path.join(folder, BACKUP_DIRNAME)
     try:
         os.makedirs(backup_dir, exist_ok=True)
-        target = os.path.join(backup_dir, f"{stem}.{time.strftime('%Y%m%d-%H%M%S')}.txt")
+        target = os.path.join(backup_dir, f"{stem}.{_backup_stamp()}.txt")
+        # Aynı milisaniyede ikinci bir kayıt gelirse üzerine yazmak yerine
+        # yeni bir ad üret: 'son 5 sürüm' sözü ancak böyle tutulur.
+        suffix = 0
+        while os.path.exists(target) and suffix < 1000:
+            suffix += 1
+            target = os.path.join(backup_dir,
+                                  f"{stem}.{_backup_stamp()}-{suffix:03d}.txt")
         shutil.copy2(txt_path, target)
     except OSError:
         return None
 
     try:
-        existing = sorted(f for f in os.listdir(backup_dir)
-                          if f.startswith(stem + ".") and f.endswith(".txt"))
+        pattern = _backup_pattern(stem)
+        existing = sorted(f for f in os.listdir(backup_dir) if pattern.match(f))
         for old in existing[:-keep]:
             try:
                 os.remove(os.path.join(backup_dir, old))
@@ -213,33 +248,150 @@ def list_backups(txt_path: str) -> List[str]:
     if not os.path.isdir(backup_dir):
         return []
     try:
-        names = [f for f in os.listdir(backup_dir)
-                 if f.startswith(stem + ".") and f.endswith(".txt")]
+        pattern = _backup_pattern(stem)
+        names = [f for f in os.listdir(backup_dir) if pattern.match(f)]
     except OSError:
         return []
     names.sort(reverse=True)
     return [os.path.join(backup_dir, n) for n in names]
 
 
-# ---------------------------------------------------------------- classes.txt
-def save_classes(path: str, names: Iterable[str]) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        for n in names:
-            f.write(f"{n}\n")
-
-
-def load_classes(path: str) -> List[str]:
-    if not path or not os.path.isfile(path):
+def backup_files(label_dir: str) -> List[str]:
+    """Klasördeki tüm yedek dosyaları (sınıf numaraları toplu değişince gerekir)."""
+    backup_dir = os.path.join(label_dir, BACKUP_DIRNAME)
+    if not os.path.isdir(backup_dir):
         return []
+    pattern = re.compile(r"^.+\." + _STAMP + r"\.txt$")
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return [ln.strip() for ln in f if ln.strip()]
+        return [os.path.join(backup_dir, f)
+                for f in sorted(os.listdir(backup_dir)) if pattern.match(f)]
     except OSError:
         return []
 
 
-def reassign_label_files(label_dir: str, old_id: int, new_id: int) -> int:
+# ---------------------------------------------------------------- classes.txt
+def _atomic_write(path: str, text: str) -> None:
+    """
+    Önce geçici dosyaya yaz, sonra yerine taşı.
+
+    Doğrudan üzerine yazmak, yazma ortasında bir hata olursa (disk doluysa,
+    program kapanırsa) eski iyi dosyayı yarım bir dosyayla değiştirir —
+    proje dosyası ve onay kuyruğu böyle tamamen kaybolabiliyordu.
+    os.replace aynı dosya sisteminde atomiktir: ya eski içerik ya yeni.
+    """
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(folder, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", newline="\n", dir=folder,
+        prefix=".tmp-", suffix=".swap", delete=False)
+    try:
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, path)
+    except BaseException:
+        try:
+            os.remove(handle.name)
+        except OSError:
+            pass
+        raise
+
+
+def save_classes(path: str, names: Iterable[str]) -> None:
+    _atomic_write(path, "".join(f"{n}\n" for n in names))
+
+
+def load_classes(path: str) -> List[str]:
+    """
+    classes.txt'i SATIR SIRASINI KORUYARAK okur.
+
+    Boş satırlar atılamaz: sınıf kimliği satır numarasıdır, dolayısıyla
+    araya düşmüş tek bir boş satır kendisinden sonraki her kimliği bir
+    kaydırır ve diskteki bütün etiketler yanlış sınıfı gösterir. Sondaki boş
+    satırlar ise gerçek bir sınıf değildir; onlar kırpılır.
+    """
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f.read().splitlines()]
+    except OSError:
+        return []
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def label_files(label_dir: str) -> List[str]:
+    """Klasördeki gerçek etiket dosyaları (classes.txt bir etiket dosyası DEĞİLDİR)."""
+    if not label_dir or not os.path.isdir(label_dir):
+        return []
+    found = []
+    for filename in sorted(os.listdir(label_dir)):
+        if not filename.lower().endswith(".txt") or filename.lower() == "classes.txt":
+            continue
+        path = os.path.join(label_dir, filename)
+        if os.path.isfile(path):
+            found.append(path)
+    return found
+
+
+def _rewrite_class_ids(path: str, convert) -> bool:
+    """
+    Bir etiket dosyasındaki sınıf kimliklerini `convert` ile yeniden yazar.
+
+    convert(cid) -> yeni kimlik, ya da None (satır silinir).
+    Koordinatlar, satır sırası ve tanımadığımız ek sütunlar olduğu gibi kalır:
+    bu fonksiyon yalnızca ilk alana dokunur. Dönüş: dosya değişti mi.
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return False
+
+    out, touched = [], False
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 5:
+            out.append(line)
+            continue
+        try:
+            cid = int(float(parts[0]))
+        except ValueError:
+            out.append(line)
+            continue
+        new_id = convert(cid)
+        if new_id is None:
+            touched = True
+            continue
+        if new_id != cid:
+            touched = True
+            parts[0] = str(new_id)
+        out.append(" ".join(parts))
+
+    if not touched:
+        return False
+    try:
+        _atomic_write(path, "\n".join(out) + ("\n" if out else ""))
+        return True
+    except OSError:
+        return False
+
+
+def _rewrite_all(label_dir: str, convert, include_backups: bool) -> int:
+    targets = label_files(label_dir)
+    if include_backups:
+        # Yedekler de kaydırılmalı: aksi hâlde eski bir yedeği geri yüklemek,
+        # artık başka bir sınıfı gösteren kimlikleri geri getirir ve kullanıcı
+        # bunu fark etmez.
+        targets += backup_files(label_dir)
+    return sum(1 for path in targets if _rewrite_class_ids(path, convert))
+
+
+def reassign_label_files(label_dir: str, old_id: int, new_id: int,
+                         include_backups: bool = True) -> int:
     """
     Diskteki tüm etiket dosyalarında bir sınıfın kutularını başka sınıfa taşır.
     (Sınıf silinirken 'kutuları başka sınıfa taşı' seçeneği için.)
@@ -247,40 +399,13 @@ def reassign_label_files(label_dir: str, old_id: int, new_id: int) -> int:
     """
     if not os.path.isdir(label_dir) or old_id == new_id:
         return 0
-    changed = 0
-    for filename in os.listdir(label_dir):
-        if not filename.lower().endswith(".txt") or filename.lower() == "classes.txt":
-            continue
-        path = os.path.join(label_dir, filename)
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                lines = handle.read().splitlines()
-        except OSError:
-            continue
-        out, touched = [], False
-        for line in lines:
-            parts = line.split()
-            if len(parts) >= 5:
-                try:
-                    if int(float(parts[0])) == old_id:
-                        parts[0] = str(new_id)
-                        touched = True
-                        out.append(" ".join(parts))
-                        continue
-                except ValueError:
-                    pass
-            out.append(line)
-        if touched:
-            try:
-                with open(path, "w", encoding="utf-8", newline="\n") as handle:
-                    handle.write("\n".join(out) + ("\n" if out else ""))
-                changed += 1
-            except OSError:
-                pass
-    return changed
+    return _rewrite_all(label_dir,
+                        lambda cid: new_id if cid == old_id else cid,
+                        include_backups)
 
 
-def remap_label_files(label_dir: str, mapping) -> int:
+def remap_label_files(label_dir: str, mapping,
+                      include_backups: bool = True) -> int:
     """
     Bir sınıf silindiğinde diskteki tüm .txt dosyalarındaki id'leri düzeltir.
     mapping: {eski_id: yeni_id veya None}. None olan satırlar silinir.
@@ -288,40 +413,6 @@ def remap_label_files(label_dir: str, mapping) -> int:
     """
     if not os.path.isdir(label_dir):
         return 0
-    changed = 0
-    for fn in os.listdir(label_dir):
-        if not fn.lower().endswith(".txt") or fn.lower() == "classes.txt":
-            continue
-        p = os.path.join(label_dir, fn)
-        try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.read().splitlines()
-        except OSError:
-            continue
-        out, touched = [], False
-        for line in lines:
-            parts = line.split()
-            if len(parts) < 5:
-                out.append(line)
-                continue
-            try:
-                cid = int(float(parts[0]))
-            except ValueError:
-                out.append(line)
-                continue
-            new_id = mapping.get(cid, cid)
-            if new_id is None:
-                touched = True
-                continue
-            if new_id != cid:
-                touched = True
-                parts[0] = str(new_id)
-            out.append(" ".join(parts))
-        if touched:
-            try:
-                with open(p, "w", encoding="utf-8", newline="\n") as f:
-                    f.write("\n".join(out) + ("\n" if out else ""))
-                changed += 1
-            except OSError:
-                pass
-    return changed
+    return _rewrite_all(label_dir,
+                        lambda cid: mapping.get(cid, cid),
+                        include_backups)

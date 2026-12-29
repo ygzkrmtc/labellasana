@@ -8,6 +8,8 @@ import json
 import os
 from typing import Dict, List, Sequence
 
+from . import yolo_io
+
 VERSION = 1
 EXTENSION = ".labelproj"
 
@@ -29,9 +31,8 @@ def build(image_dir: str, label_dir: str,
 def save(path: str, document: dict) -> str:
     if not path.lower().endswith(EXTENSION):
         path += EXTENSION
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(document, handle, ensure_ascii=False, indent=2)
+    # Atomik yazım: yarım kalan bir yazma eski proje dosyasını yok ediyordu.
+    yolo_io._atomic_write(path, json.dumps(document, ensure_ascii=False, indent=2))
     return path
 
 
