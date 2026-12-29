@@ -48,3 +48,11 @@ Claude outputs/
 Thumbs.db
 .idea/
 .vscode/
+
+# Yerel yardimci betikler ve gunlukler (depoya girmemeli)
+YAYINLA.bat
+TEMIZLE_VE_EXE.bat
+yayinla_log.txt
+exe_log.txt
+/python
+/python3
