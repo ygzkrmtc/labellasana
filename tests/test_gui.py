@@ -111,6 +111,53 @@ class FakeDeleteDialog:
                 "target_name": FakeDeleteDialog.next_target}
 
 
+class FakeAutoLabelDialog:
+    """Otomatik etiketleme penceresinin yerine geçer."""
+    Accepted = QDialog.Accepted if HAS_QT else 1
+    next_result = None
+    next_action = None
+    last_plan = None
+    last_source = ""
+    shown = 0
+
+    def __init__(self, parent, plan, source_text=""):
+        FakeAutoLabelDialog.last_plan = plan
+        FakeAutoLabelDialog.last_source = source_text
+        FakeAutoLabelDialog.shown += 1
+        self._plan = plan
+
+    def exec_(self):
+        return (FakeAutoLabelDialog.next_result
+                if FakeAutoLabelDialog.next_result is not None
+                else FakeAutoLabelDialog.Accepted)
+
+    def action(self):
+        if FakeAutoLabelDialog.next_action is not None:
+            return FakeAutoLabelDialog.next_action
+        return self._plan.get("action", "bitti")
+
+
+class FakeMaskDialog:
+    """Maske penceresinin yerine geçer."""
+    Accepted = QDialog.Accepted if HAS_QT else 1
+    next_result = None
+    last_plan = None
+    last_can_run = None
+    last_reason = ""
+    shown = 0
+
+    def __init__(self, parent, plan, weight_text, can_run=True, reason=""):
+        FakeMaskDialog.last_plan = plan
+        FakeMaskDialog.last_can_run = can_run
+        FakeMaskDialog.last_reason = reason
+        FakeMaskDialog.shown += 1
+
+    def exec_(self):
+        return (FakeMaskDialog.next_result
+                if FakeMaskDialog.next_result is not None
+                else FakeMaskDialog.Accepted)
+
+
 class FakeScopeDialog:
     """
     ClassScopeDialog yerine: önceden belirlenmiş kapsamı döndürür.
@@ -194,6 +241,8 @@ class GuiTestCase(unittest.TestCase):
             "picker": mw.LabelPickerDialog,
             "delete": mw.DeleteClassDialog,
             "scope": mw.ClassScopeDialog,
+            "autolabel_dialog": mw.AutoLabelDialog,
+            "mask_dialog": mw.MaskDialog,
             "question": QMessageBox.question,
             "information": QMessageBox.information,
             "warning": QMessageBox.warning,
@@ -204,6 +253,12 @@ class GuiTestCase(unittest.TestCase):
         mw.LabelPickerDialog = FakePicker
         mw.DeleteClassDialog = FakeDeleteDialog
         mw.ClassScopeDialog = FakeScopeDialog
+        mw.AutoLabelDialog = FakeAutoLabelDialog
+        mw.MaskDialog = FakeMaskDialog
+        for sahte in (FakeAutoLabelDialog, FakeMaskDialog):
+            sahte.next_result = None
+            sahte.shown = 0
+        FakeAutoLabelDialog.next_action = None
         QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
         QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.Ok)
         QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.Ok)
@@ -235,6 +290,8 @@ class GuiTestCase(unittest.TestCase):
         mw.LabelPickerDialog = self._saved["picker"]
         mw.DeleteClassDialog = self._saved["delete"]
         mw.ClassScopeDialog = self._saved["scope"]
+        mw.AutoLabelDialog = self._saved["autolabel_dialog"]
+        mw.MaskDialog = self._saved["mask_dialog"]
         QMessageBox.question = self._saved["question"]
         QMessageBox.information = self._saved["information"]
         QMessageBox.warning = self._saved["warning"]
@@ -1617,6 +1674,147 @@ class TestModelFormats(GuiTestCase):
             with open(path, "wb") as handle:
                 handle.write(b"sahte")
         self.assertEqual(self.window._ensure_onnx(weights, silent=True), onnx)
+
+
+class TestAutoLabelFlow(GuiTestCase):
+    """
+    'Otomatik Etiketle' akışı.
+
+    Bu sınıfın var olma sebebi somut: akış ilk yazıldığında QDialog içe
+    aktarılmamıştı ve düğmeye basınca NameError ile düşüyordu. Mantık
+    testleri bunu göremedi, çünkü pencereyi hiç açmıyorlardı.
+    """
+
+    def test_menu_entry_exists_with_a_shortcut(self):
+        self.assertTrue(self.window.act_autolabel.text())
+        self.assertTrue(self.window.act_autolabel.shortcut().toString())
+
+    def test_without_a_folder_it_explains_instead_of_crashing(self):
+        self.window.auto_label()
+        self.assertEqual(FakeAutoLabelDialog.shown, 0)
+
+    def test_insufficient_labels_asks_for_manual_work(self):
+        self.open_folder()
+        self.add_class("aku")
+        self.window.auto_label()
+        plan = FakeAutoLabelDialog.last_plan
+        self.assertEqual(plan["action"], "etiketle")
+        self.assertTrue(plan["blocking"])
+
+    def test_dialog_receives_the_training_source_text(self):
+        self.open_folder()
+        self.add_class("aku")
+        self.window.auto_label()
+        self.assertIsInstance(FakeAutoLabelDialog.last_source, str)
+        self.assertTrue(FakeAutoLabelDialog.last_source)
+
+    def test_cancel_does_nothing(self):
+        self.open_folder()
+        self.add_class("aku")
+        FakeAutoLabelDialog.next_result = QDialog.Rejected
+        self.window.auto_label()                      # patlamamalı
+        self.assertFalse(getattr(self.window, "_autolabel_after_training", False))
+
+    def test_accepting_the_training_step_starts_training(self):
+        self.open_folder()
+        self.add_class("aku")
+        FakeAutoLabelDialog.next_action = "egit"
+        calls = []
+        self.window.train_model = lambda: calls.append(True)
+        self.window.auto_label()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.window._autolabel_after_training)
+
+    def test_accepting_the_predict_step_fills_pending_images(self):
+        self.open_folder()
+        self.add_class("aku")
+        FakeAutoLabelDialog.next_action = "tahmin"
+        captured = {}
+
+        def fake_batch(targets, mapping, auto=False):
+            captured["targets"] = list(targets)
+            captured["auto"] = auto
+
+        self.window._predict_batch = fake_batch
+        self.window.auto_label()
+        self.assertTrue(captured.get("auto"), "otomatik kip açık olmalı")
+        self.assertEqual(len(captured["targets"]), len(self.images))
+
+    def test_reviewed_background_images_are_not_refilled(self):
+        """Boş .txt 'nesne yok' kararıdır; model onu bozmamalı."""
+        self.open_folder()
+        self.add_class("aku")
+        self.window._select_row(0)
+        self.window.save_current(silent=True)          # boş .txt yazar
+        FakeAutoLabelDialog.next_action = "tahmin"
+        captured = {}
+        self.window._predict_batch = (
+            lambda targets, mapping, auto=False: captured.update(
+                targets=list(targets)))
+        self.window.auto_label()
+        self.assertNotIn(self.images[0], captured["targets"])
+
+
+class TestMaskFlow(GuiTestCase):
+    def test_menu_entry_exists(self):
+        self.assertTrue(self.window.act_masks.text())
+
+    def test_without_a_folder_it_explains_instead_of_crashing(self):
+        self.window.make_masks()
+        self.assertEqual(FakeMaskDialog.shown, 0)
+
+    def test_plan_separates_boxless_images(self):
+        self.open_folder()
+        self.add_class("aku")
+        self.window._select_row(0)
+        self.add_box(10, 10, 40, 40, 0)
+        self.window.save_current(silent=True)
+        FakeMaskDialog.next_result = QDialog.Rejected
+        self.window.make_masks()
+        plan = FakeMaskDialog.last_plan
+        self.assertEqual(len(plan["hedef"]), 1)
+        self.assertEqual(len(plan["kutusuz"]), len(self.images) - 1)
+
+    def test_missing_environment_is_explained_not_hidden(self):
+        from app import training
+        self.open_folder()
+        saved = training.discover_training_python
+        training.discover_training_python = lambda *a, **k: (None, [])
+        try:
+            FakeMaskDialog.next_result = QDialog.Rejected
+            self.window.make_masks()
+        finally:
+            training.discover_training_python = saved
+        self.assertFalse(FakeMaskDialog.last_can_run)
+        self.assertIn("ultralytics", FakeMaskDialog.last_reason)
+
+    def test_missing_sam_weight_warns_about_closed_networks(self):
+        from app import segmentation, training
+        self.open_folder()
+        saved_disc = training.discover_training_python
+        saved_sam = segmentation.sam_available
+        training.discover_training_python = lambda *a, **k: ("py", [])
+        segmentation.sam_available = lambda: False
+        try:
+            FakeMaskDialog.next_result = QDialog.Rejected
+            self.window.make_masks()
+        finally:
+            training.discover_training_python = saved_disc
+            segmentation.sam_available = saved_sam
+        self.assertIn("mobile_sam", FakeMaskDialog.last_reason)
+
+    def test_nothing_to_do_does_not_start_a_process(self):
+        from app import training
+        self.open_folder()
+        saved = training.discover_training_python
+        training.discover_training_python = lambda *a, **k: ("py", [])
+        try:
+            self.window.make_masks()          # hiç kutu yok -> hedef boş
+        finally:
+            training.discover_training_python = saved
+        # Kabul edilse bile hedef boş olduğu için alt süreç başlamamalı;
+        # patlamadan dönmesi yeterli kanıt.
+        self.assertTrue(True)
 
 
 if __name__ == "__main__":

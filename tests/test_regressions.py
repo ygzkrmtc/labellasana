@@ -454,3 +454,51 @@ class TestMagneticSnapAccuracy(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestSelfTest(unittest.TestCase):
+    """
+    `--selftest`: arayüz açmadan kurulumu denetler.
+
+    Neden kilitleniyor: `--windowed` .exe'nin konsolu yok, bu yüzden
+    "pencere açıldı" ile "onnxruntime gerçekten gömüldü" aynı şey değil.
+    Derlemeden hemen sonra bunu kanıtlayan tek şey bu mod.
+    """
+
+    def _run(self, args):
+        import subprocess
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        return subprocess.run([sys.executable, os.path.join(root, "main.py")] + args,
+                              capture_output=True, text=True, env=env, timeout=180)
+
+    def test_selftest_runs_without_opening_a_window(self):
+        out = self._run(["--selftest"])
+        self.assertIn("oz denetim", out.stdout)
+        self.assertIn("SONUC:", out.stdout)
+
+    def test_report_is_written_to_the_given_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "rapor.txt")
+            self._run(["--selftest", target])
+            self.assertTrue(os.path.exists(target), "rapor dosyası yazılmalı")
+            with open(target, encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("Model ile tahmin", text)
+            self.assertIn("Model egitimi", text)
+
+    def test_exit_code_reports_missing_inference(self):
+        """onnxruntime varsa 0, yoksa 0 olmayan bir kod dönmeli."""
+        out = self._run(["--selftest"])
+        try:
+            import onnxruntime  # noqa: F401
+            expected = 0
+        except Exception:
+            expected = 1
+        self.assertEqual(out.returncode, expected)
+
+    def test_report_names_both_prediction_and_training(self):
+        # Eğitimin exe'nin İÇİNDE olmadığı raporda açıkça yazmalı: kullanıcı
+        # "exe'de torch yok" diye hata sanmasın.
+        out = self._run(["--selftest"])
+        self.assertIn("ayri bir Python ortaminda", out.stdout)

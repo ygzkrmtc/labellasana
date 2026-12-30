@@ -57,6 +57,153 @@ def training_env_dir(project_dir: str) -> str:
     return os.path.join(project_dir, TRAIN_ENV_DIRNAME)
 
 
+# --------------------------------------------- Gömülü (taşınabilir) ortam
+#
+# Tam çevrimdışı dağıtımda exe'nin yanında şu ağaç bulunur:
+#
+#   YOLO_Etiketleyici.exe
+#   runtime/
+#       python/python.exe          <- taşınabilir Python (torch, ultralytics)
+#       weights/yolov8n.pt ...     <- temel ağırlıklar, indirme yok
+#       weights/mobile_sam.pt      <- kutudan maske üretimi
+#       ultralytics_cfg/           <- YOLO_CONFIG_DIR: yazılabilir, font gömülü
+#       wheels/cuda/               <- NVIDIA varsa yükseltme tekerlekleri
+#
+# Bu ağaç varsa hiçbir şey internetten indirilmez. Yoksa program eskisi gibi
+# makinedeki Python'ları tarar; iki kip de desteklenir.
+
+RUNTIME_DIRNAME = "runtime"
+
+
+def app_dir() -> str:
+    """Exe'nin (ya da kaynaktan çalışırken deponun) bulunduğu klasör."""
+    if is_frozen():
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def runtime_dir() -> str:
+    return os.path.join(app_dir(), RUNTIME_DIRNAME)
+
+
+def bundled_python() -> Optional[str]:
+    """
+    Exe'nin yanındaki taşınabilir Python. Yoksa None.
+
+    Birden çok yerleşim denenir: paket 'runtime/python' ile üretilir, ama
+    elle kurulmuş bir sanal ortam da kabul edilir.
+    """
+    base = runtime_dir()
+    adaylar = [
+        os.path.join(base, "python", "python.exe" if os.name == "nt" else "python"),
+        venv_python(os.path.join(base, "python")),
+        venv_python(base),
+        os.path.join(app_dir(), "python", "python.exe" if os.name == "nt" else "python"),
+    ]
+    for yol in adaylar:
+        if os.path.isfile(yol):
+            return yol
+    return None
+
+
+def bundled_weights_dir() -> Optional[str]:
+    """Temel ağırlıkların gömülü klasörü. Yoksa None."""
+    yol = os.path.join(runtime_dir(), "weights")
+    return yol if os.path.isdir(yol) else None
+
+
+def bundled_weight(name: str) -> Optional[str]:
+    """
+    Verilen temel modelin gömülü dosyası, örn. 'yolov8n.pt'.
+
+    Çevrimdışı makinede bu şart: ultralytics, adıyla verilen bir modeli
+    bulamazsa onu internetten indirmeye çalışır ve eğitim 'bağlantı yok'
+    diye düşer.
+    """
+    klasor = bundled_weights_dir()
+    if not klasor:
+        return None
+    yol = os.path.join(klasor, os.path.basename(name))
+    return yol if os.path.isfile(yol) else None
+
+
+def resolve_base_model(name: str) -> str:
+    """Temel model adını, varsa gömülü dosya yoluna çevirir."""
+    if not name:
+        return name
+    if os.path.isabs(name) and os.path.isfile(name):
+        return name
+    return bundled_weight(name) or name
+
+
+def offline_env() -> Dict[str, str]:
+    """
+    Alt süreçlere verilecek ek ortam değişkenleri.
+
+    ultralytics açılışta sürüm denetimi yapar, eksik font indirir ve ayar
+    dosyasını kullanıcı profiline yazar. Çevrimdışı makinede bunların her
+    biri ya uzun bir zaman aşımı ya da sessiz bir hata demektir; yazılabilir
+    ve önceden doldurulmuş bir yapılandırma klasörü vererek hepsini
+    kapatıyoruz.
+    """
+    degerler: Dict[str, str] = {}
+    cfg = os.path.join(runtime_dir(), "ultralytics_cfg")
+    if os.path.isdir(cfg):
+        degerler["YOLO_CONFIG_DIR"] = cfg
+        degerler["MPLCONFIGDIR"] = cfg
+    if bundled_python():
+        # Paket çevrimdışı çalışmak üzere üretildi: ağ denemesi yapılmasın.
+        degerler["YOLO_OFFLINE"] = "1"
+        degerler["HF_HUB_OFFLINE"] = "1"
+        degerler["NO_ALBUMENTATIONS_UPDATE"] = "1"
+    return degerler
+
+
+def subprocess_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """os.environ + çevrimdışı ayarlar; alt süreç çağrılarında kullanılır."""
+    ortam = dict(os.environ)
+    ortam.update(offline_env())
+    if extra:
+        ortam.update(extra)
+    return ortam
+
+
+def has_nvidia_gpu() -> bool:
+    """
+    NVIDIA sürücüsü var mı — torch'a gerek kalmadan, anında.
+
+    Paket CPU torch ile gelir; bu doğruysa ilk açılışta CUDA tekerlekleri
+    kurulabilir. nvidia-smi çalıştırmak yerine varlığına bakıyoruz, çünkü
+    çalıştırmak saniyeler sürebiliyor ve arayüzü dondurur.
+    """
+    if shutil.which("nvidia-smi"):
+        return True
+    if os.name == "nt":
+        for kok in (os.environ.get("SystemRoot", "C:\\Windows"),):
+            if os.path.isfile(os.path.join(kok, "System32", "nvml.dll")):
+                return True
+    return os.path.exists("/proc/driver/nvidia/version")
+
+
+def cuda_wheels_dir() -> Optional[str]:
+    yol = os.path.join(runtime_dir(), "wheels", "cuda")
+    return yol if os.path.isdir(yol) else None
+
+
+def cuda_upgrade_command(python_exe: str) -> Optional[List[str]]:
+    """
+    Gömülü CUDA tekerleklerinden torch'u yükseltme komutu. Ağ kullanmaz.
+
+    --no-index: paketin içindeki tekerleklerden başka hiçbir yere bakmaz,
+    böylece çevrimdışı makinede takılmaz.
+    """
+    klasor = cuda_wheels_dir()
+    if not klasor:
+        return None
+    return [python_exe, "-m", "pip", "install", "--no-index",
+            "--find-links", klasor, "--upgrade", "torch", "torchvision"]
+
+
 def find_training_python(project_dir: str) -> Optional[str]:
     """Proje yanında kurulmuş eğitim ortamı varsa onun python'unu döndürür."""
     if not project_dir:
@@ -144,6 +291,7 @@ def candidate_pythons(project_dir: str = "") -> List[str]:
         seen.add(real)
         found.append(path)
 
+    add(bundled_python())                             # exe'nin yanındaki paket
     if project_dir:                                   # proje yanındaki ortam
         add(venv_python(training_env_dir(project_dir)))
     add(base_python())                                # uygulamanın Python'u
@@ -373,8 +521,37 @@ def default_options(image_count: int, has_gpu: bool = False) -> dict:
     }
 
 
+def describe_training_source(python_exe: str, project_dir: str = "") -> str:
+    """Bulunan yorumlayıcının nereden geldiğini kullanıcı diliyle söyler."""
+    if not python_exe:
+        return "bulunamadı"
+    try:
+        hedef = os.path.normcase(os.path.realpath(python_exe))
+    except OSError:
+        hedef = os.path.normcase(python_exe)
+
+    def ayni(baska):
+        if not baska:
+            return False
+        try:
+            return os.path.normcase(os.path.realpath(baska)) == hedef
+        except OSError:
+            return False
+
+    if ayni(bundled_python()):
+        return "uygulamayla gelen taşınabilir ortam"
+    if project_dir and ayni(venv_python(training_env_dir(project_dir))):
+        return "proje klasöründeki eğitim ortamı"
+    if ayni(base_python()):
+        return "uygulamanın kendi Python'u"
+    return "sistemde kurulu Python"
+
+
 def build_config(data_yaml: str, project_dir: str, options: dict) -> dict:
     merged = dict(options or {})
+    # Temel model adı ('yolov8n.pt') gömülü dosyaya çevrilir. Çevrimdışı
+    # makinede şart: ultralytics bulamadığı modeli indirmeye çalışır.
+    merged["base_model"] = resolve_base_model(merged.get("base_model", ""))
     merged.update({
         "data": os.path.abspath(data_yaml),
         "project": os.path.abspath(work_dir(project_dir)),

@@ -4,19 +4,22 @@ import os
 import time
 from typing import Dict, List, Optional, Set
 
-from PyQt5.QtCore import QPointF, QRectF, QSettings, QSize, Qt
+from PyQt5.QtCore import (QPointF, QProcess, QProcessEnvironment,
+                          QRectF, QSettings, QSize, Qt)
 from PyQt5.QtGui import QColor, QIcon, QImage, QImageReader, QKeySequence
 from PyQt5.QtWidgets import (QAbstractItemView, QAction, QActionGroup,
-                             QApplication, QCheckBox, QFileDialog, QHBoxLayout,
+                             QApplication, QCheckBox, QDialog, QFileDialog,
+                             QHBoxLayout,
                              QInputDialog, QLabel, QListWidget, QListWidgetItem,
                              QMainWindow, QMenu, QMessageBox, QProgressDialog,
                              QPushButton, QShortcut, QSplitter, QVBoxLayout,
                              QWidget)
 
-from . import (audit, converters, dataset, imaging, inference, label_index,
-               project, review, theme, training, yolo_io)
+from . import (audit, autolabel, converters, dataset, imaging, inference,
+               label_index, project, review, segmentation, theme, training,
+               yolo_io)
 from . import __version__
-from .ai_dialogs import PredictDialog
+from .ai_dialogs import AutoLabelDialog, MaskDialog, PredictDialog
 from .train_dialog import TrainDialog
 from .audit_dialog import AuditDialog
 from .canvas import Canvas, Mode, qimage_to_array
@@ -426,10 +429,17 @@ class MainWindow(QMainWindow):
         self.act_discard_proposals = self._action("Önerileri Sil", None,
                                                   self.discard_proposals)
         self.act_train = self._action("Model Eğit...", None, self.train_model)
+        self.act_autolabel = self._action("Otomatik Etiketle...", "Ctrl+Shift+A",
+                                          self.auto_label)
+        self.act_masks = self._action("Kutulardan Maske Üret...", None,
+                                      self.make_masks)
         self.act_env_status = self._action("Kurulum Durumu...", None,
                                            self.show_environment_status)
 
+        ai_menu.addAction(self.act_autolabel)
+        ai_menu.addSeparator()
         ai_menu.addAction(self.act_train)
+        ai_menu.addAction(self.act_masks)
         self.models_menu = ai_menu.addMenu("Modeller")
         self.models_menu.aboutToShow.connect(self._rebuild_models_menu)
         ai_menu.addSeparator()
@@ -2409,7 +2419,8 @@ class MainWindow(QMainWindow):
             f"{added} öneri eklendi (güven ≥ {self._conf:.2f}). "
             f"Enter ile kabul, Esc ile sil.", 8000)
 
-    def _predict_batch(self, targets: List[str], mapping):
+    def _predict_batch(self, targets: List[str], mapping,
+                       auto: bool = False):
         if not targets:
             return
         if self.canvas.is_dirty() and not self._save_before_move():
@@ -2438,10 +2449,15 @@ class MainWindow(QMainWindow):
                 continue
 
             rows = []
-            for class_id, x1, y1, x2, y2, _score in detections:
+            dusuk_guven = False
+            for class_id, x1, y1, x2, y2, score in detections:
                 target_class = class_id if mapping is None else mapping.get(class_id)
                 if target_class is None:
                     continue
+                if auto and score < autolabel.DISCARD_BELOW:
+                    continue          # gürültü: temizlemesi etiketlemekten uzun
+                if auto and score < autolabel.REVIEW_BELOW:
+                    dusuk_guven = True
                 rows.append((target_class, x1, y1, x2, y2))
 
             reader = QImageReader(path)
@@ -2456,7 +2472,12 @@ class MainWindow(QMainWindow):
             except OSError:
                 failed += 1
                 continue
-            pending.add(os.path.basename(path))
+            # Otomatik kipte yalnızca şüpheli resimler işaretlenir: her resmi
+            # işaretlemek inceleme kuyruğunu anlamsızlaştırır, kullanıcı da
+            # hepsini tek tek açmak zorunda kalır. Elle kipte eskisi gibi
+            # hepsi işaretlenir, çünkü orada kararı kullanıcı vermiştir.
+            if (not auto) or dusuk_guven or not rows:
+                pending.add(os.path.basename(path))
             written += 1
             boxes_total += len(rows)
 
@@ -2474,6 +2495,143 @@ class MainWindow(QMainWindow):
             + (f"<br>{failed} resim atlandı." if failed else "")
             + "<br><br>Bu resimler listede <b>?</b> ile işaretli; açıp "
               "onayladıkça işaret kalkar.")
+
+    # ----------------------------------------------- otomatik etiketleme
+    def auto_label(self):
+        """
+        Tek düğmelik döngü: durumu ölç, sıradaki adımı yap.
+
+        Kullanıcıya eşik, kapsam ya da güven değeri sorulmaz — döngünün bütün
+        amacı bu kararları ondan almak. Pencere sadece ne yapılacağını ve
+        nedenini gösterir.
+        """
+        if not self.image_dir:
+            QMessageBox.information(self, "Klasör yok",
+                                    "Önce resim klasörü açın.")
+            return
+
+        plan = autolabel.cycle_plan(self.images, self.label_dir,
+                                    self.classes.names(),
+                                    has_model=self._detector is not None)
+        yorumlayici, _ = training.discover_training_python(self.image_dir or "")
+        kaynak = training.describe_training_source(yorumlayici or "",
+                                                   self.image_dir or "")
+
+        dialog = AutoLabelDialog(self, plan, kaynak)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+
+        if dialog.action() == "egit":
+            # Eğitim bitince _on_model_trained modeli yükler; kullanıcı
+            # döngüyü tekrar çalıştırdığında 'tahmin' adımına geçilir.
+            self._autolabel_after_training = True
+            self.train_model()
+            return
+
+        if dialog.action() == "tahmin":
+            hedefler = list(plan["pending"])
+            self._predict_batch(hedefler, None, auto=True)
+
+    def make_masks(self):
+        """Mevcut kutuları SAM ile poligon maskeye çevirir (alt süreç)."""
+        if not self.image_dir:
+            QMessageBox.information(self, "Klasör yok",
+                                    "Önce resim klasörü açın.")
+            return
+        if self.canvas.is_dirty() and not self._save_before_move():
+            return
+
+        plan = segmentation.plan(self.images, self.label_dir)
+        agirlik = segmentation.resolve_sam_weight()
+        yorumlayici, _ = training.discover_training_python(self.image_dir or "")
+
+        calisabilir = bool(yorumlayici)
+        sebep = ""
+        if not yorumlayici:
+            sebep = ("Maske üretimi için ultralytics'in kurulu olduğu bir "
+                     "Python ortamı gerekiyor; bulunamadı. "
+                     "'Model Eğit' penceresinden kurabilirsiniz.")
+        elif not segmentation.sam_available():
+            sebep = ("SAM ağırlığı (mobile_sam.pt) uygulamanın yanında yok; "
+                     "ultralytics onu internetten indirmeye çalışacak. "
+                     "Kapalı ağdaysanız önce dosyayı runtime/weights "
+                     "klasörüne koyun.")
+
+        dialog = MaskDialog(self, plan,
+                            os.path.basename(agirlik) if agirlik else "yok",
+                            can_run=calisabilir, reason=sebep)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+
+        hedefler = list(plan["hedef"])
+        if not hedefler:
+            return
+
+        job = segmentation.write_job(self.image_dir, hedefler, self.label_dir)
+        komut = segmentation.mask_command(yorumlayici, self.image_dir, job)
+
+        progress = QProgressDialog("SAM maskeleri üretiyor...", "İptal",
+                                   0, len(hedefler), self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        process = QProcess(self)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+        ortam = QProcessEnvironment.systemEnvironment()
+        ortam.insert("PYTHONUNBUFFERED", "1")
+        ortam.insert("PYTHONIOENCODING", "utf-8")
+        for anahtar, deger in training.offline_env().items():
+            ortam.insert(anahtar, deger)
+        process.setProcessEnvironment(ortam)
+
+        durum = {"islenen": 0, "maske": 0, "hata": ""}
+
+        def oku():
+            metin = bytes(process.readAllStandardOutput()).decode("utf-8",
+                                                                   "replace")
+            for satir in metin.splitlines():
+                ilerleme = segmentation.parse_progress(satir)
+                if ilerleme:
+                    durum["islenen"] += 1
+                    durum["maske"] += ilerleme[1]
+                    progress.setValue(durum["islenen"])
+                    progress.setLabelText(
+                        f"{os.path.basename(ilerleme[0])}\n"
+                        f"({durum['islenen']}/{len(hedefler)})")
+                elif satir.startswith(segmentation.MARK_ERROR):
+                    durum["hata"] = satir[len(segmentation.MARK_ERROR):]
+
+        process.readyReadStandardOutput.connect(oku)
+        process.start(komut[0], komut[1:])
+        if not process.waitForStarted(10000):
+            progress.close()
+            QMessageBox.critical(self, "Başlatılamadı",
+                                 "Maske alt süreci başlatılamadı.")
+            return
+
+        while process.state() != QProcess.NotRunning:
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                process.kill()
+                break
+            process.waitForReadyRead(200)
+        oku()
+        progress.close()
+
+        self._rebuild_label_index()
+        if self.current_index >= 0:
+            self._load_image_at(self.current_index, force=True)
+
+        if durum["hata"]:
+            QMessageBox.critical(self, "Maske üretimi başarısız", durum["hata"])
+            return
+        QMessageBox.information(
+            self, "Maske üretimi bitti",
+            f"{durum['islenen']} resim işlendi, {durum['maske']} maske yazıldı."
+            "<br><br>Kutularınız duruyor; maskeler aynı .txt dosyalarına "
+            "eklendi. Segmentation eğitimi için veri setini yeniden "
+            "dışa aktarın.")
 
     def accept_proposals(self):
         count = self.canvas.accept_proposals()

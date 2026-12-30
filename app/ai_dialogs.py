@@ -115,3 +115,134 @@ class PredictDialog(QDialog):
         return {"scope": scope,
                 "conf": float(self.conf_spin.value()),
                 "iou": float(self.iou_spin.value())}
+
+
+class AutoLabelDialog(QDialog):
+    """
+    Otomatik etiketleme döngüsünün planını gösterir ve onay alır.
+
+    Tasarım kararı: bu pencere AYAR sormaz, DURUM gösterir. Eşikler, kapsam,
+    güven değeri gibi şeyleri kullanıcıya sormak döngünün amacını bozardı —
+    amaç tam olarak bu kararları kullanıcıdan almak. Pencere yalnızca "şu
+    anda yapılacak iş bu, başlayayım mı" diye sorar ve neden o iş olduğunu
+    yazar.
+    """
+
+    def __init__(self, parent, plan: dict, source_text: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("Otomatik Etiketle")
+        self._action = str(plan.get("action", "bitti"))
+
+        layout = QVBoxLayout(self)
+
+        basliklar = {
+            "etiketle": "Önce elle etiket gerekiyor",
+            "egit": "1. adım: model eğitilecek",
+            "tahmin": "Kalan resimler doldurulacak",
+            "bitti": "Yapacak iş kalmadı",
+        }
+        baslik = QLabel(f"<b>{basliklar.get(self._action, '')}</b>", self)
+        layout.addWidget(baslik)
+
+        mesaj = QLabel(str(plan.get("message", "")), self)
+        mesaj.setWordWrap(True)
+        layout.addWidget(mesaj)
+
+        readiness = plan.get("readiness")
+        if readiness is not None:
+            durum = QGroupBox("Veri seti", self)
+            durum_duzen = QVBoxLayout(durum)
+            ozet = QLabel(readiness.summary(), durum)
+            ozet.setTextFormat(Qt.PlainText)
+            durum_duzen.addWidget(ozet)
+            layout.addWidget(durum)
+
+        engeller = list(plan.get("blocking") or [])
+        if engeller:
+            kutu = QGroupBox("Eksikler", self)
+            kutu_duzen = QVBoxLayout(kutu)
+            for sebep in engeller:
+                etiket = QLabel("• " + sebep, kutu)
+                etiket.setWordWrap(True)
+                kutu_duzen.addWidget(etiket)
+            layout.addWidget(kutu)
+
+        uyarilar = list(plan.get("warnings") or [])
+        if uyarilar and not engeller:
+            kutu = QGroupBox("Dikkat", self)
+            kutu_duzen = QVBoxLayout(kutu)
+            for uyari in uyarilar:
+                etiket = QLabel("• " + uyari, kutu)
+                etiket.setWordWrap(True)
+                kutu_duzen.addWidget(etiket)
+            layout.addWidget(kutu)
+
+        if source_text:
+            kaynak = QLabel(f"Eğitim ortamı: {source_text}", self)
+            kaynak.setWordWrap(True)
+            layout.addWidget(kaynak)
+
+        if self._action in ("egit", "tahmin"):
+            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
+                                       self)
+            buttons.button(QDialogButtonBox.Ok).setText(
+                "Eğitimi Başlat" if self._action == "egit" else "Doldur")
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.reject)
+        else:
+            buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+            buttons.rejected.connect(self.reject)
+            buttons.accepted.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def action(self) -> str:
+        return self._action
+
+
+class MaskDialog(QDialog):
+    """Kutulardan maske üretimi: kapsam ve kaç resmin etkileneceği."""
+
+    def __init__(self, parent, plan: dict, weight_text: str,
+                 can_run: bool = True, reason: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("Kutulardan Maske Üret")
+
+        layout = QVBoxLayout(self)
+        aciklama = QLabel(
+            "Mevcut dikdörtgen kutularınız SAM ile poligon maskeye çevrilir. "
+            "Kutular silinmez; maskeler aynı .txt dosyasına eklenir, böylece "
+            "istediğinizde tespit (detection) verisine geri dönebilirsiniz.", self)
+        aciklama.setWordWrap(True)
+        layout.addWidget(aciklama)
+
+        hedef = len(plan.get("hedef") or [])
+        atlanan = len(plan.get("atlanan") or [])
+        kutusuz = len(plan.get("kutusuz") or [])
+
+        kutu = QGroupBox("Kapsam", self)
+        kutu_duzen = QVBoxLayout(kutu)
+        kutu_duzen.addWidget(QLabel(f"Maske üretilecek: {hedef} resim", kutu))
+        if atlanan:
+            kutu_duzen.addWidget(QLabel(f"Zaten maskeli, atlanacak: {atlanan}", kutu))
+        if kutusuz:
+            etiket = QLabel(
+                f"Kutusu olmadığı için atlanacak: {kutusuz}\n"
+                "(SAM'e verilecek istem yok; istemsiz çalıştırmak sınıfı "
+                "bilinmeyen yüzlerce maske üretirdi.)", kutu)
+            etiket.setWordWrap(True)
+            kutu_duzen.addWidget(etiket)
+        layout.addWidget(kutu)
+
+        layout.addWidget(QLabel(f"SAM ağırlığı: {weight_text}", self))
+
+        if not can_run:
+            uyari = QLabel(reason, self)
+            uyari.setWordWrap(True)
+            layout.addWidget(uyari)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        buttons.button(QDialogButtonBox.Ok).setText("Maske Üret")
+        buttons.button(QDialogButtonBox.Ok).setEnabled(bool(can_run and hedef))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)

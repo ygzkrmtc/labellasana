@@ -475,6 +475,11 @@ class TrainDialog(QDialog):
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert("PYTHONUNBUFFERED", "1")   # çıktı anında aksın
         environment.insert("PYTHONIOENCODING", "utf-8")
+        # Çevrimdışı paketle çalışıyorsak: ultralytics'in sürüm denetimi,
+        # font indirmesi ve kullanıcı profiline yazma denemesi kapatılır.
+        # Bunlar kapalı ağda uzun zaman aşımlarına ve sessiz hatalara yol açar.
+        for anahtar, deger in training.offline_env().items():
+            environment.insert(anahtar, deger)
         process.setProcessEnvironment(environment)
         process.readyReadStandardOutput.connect(self._on_output)
         process.finished.connect(self._on_finished)

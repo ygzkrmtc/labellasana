@@ -22,10 +22,12 @@ yolo_labeler/
 │   ├── dialogs.py             # sınıf/kısayol/uyarı bileşenleri
 │   ├── dataset_dialogs.py     # dışa aktarma sihirbazı, istatistik paneli
 │   ├── label_index.py         # resim -> sınıf indeksi               (Qt'siz)
+│   ├── autolabel.py           # otomatik etiketleme kararları        (Qt'siz)
+│   ├── segmentation.py        # kutudan maske, poligon etiketler     (Qt'siz)
 │   ├── audit_dialog.py        # kalite denetimi paneli
 │   ├── ai_dialogs.py          # tahmin ayarları
 │   └── main_window.py         # menüler, paneller, iş akışları
-└── tests/                     # 358 test (mantık + arayüz, hepsi otomatik)
+└── tests/                     # 443 test (mantık + arayüz, hepsi otomatik)
 ```
 
 ## Kurulum
@@ -84,7 +86,7 @@ python -m tests.run_all
 ```
 
 Arayüz testleri Qt'nin `offscreen` sürücüsüyle çalışır; ekran gerekmez, pencere
-açılmaz. Beklenen çıktı: **358 test, 0 hata**.
+açılmaz. Beklenen çıktı: **443 test, 0 hata**.
 
 Testler özellikle şunları kilitler: sınıf silindiğinde sahipsiz kutu kalmaması,
 silinen sınıfın geri gelmemesi, kaydet/oku turunda koordinatların korunması,
@@ -222,6 +224,105 @@ Sonraki seferlerde **Yapay Zekâ → Modeller** menüsünden istediğiniz sürü
 > çizsin — siz sadece düzeltin. Bu döngü etiketleme süresini tipik olarak
 > birkaç kat kısaltır.
 
+## Otomatik etiketleme döngüsü
+
+`Yapay Zekâ → Otomatik Etiketle` (`Ctrl+Shift+A`)
+
+Tek düğme; eşik, kapsam ya da güven değeri sormaz — döngünün amacı tam olarak
+bu kararları kullanıcıdan almak. Pencere yalnızca o an yapılacak işi ve nedenini
+gösterir:
+
+| Durum | Yapılan |
+|---|---|
+| Etiket yetersiz | Eksikler yazılır (en az 10 resim, her sınıfta 5 örnek) |
+| Hazır, model yok | Eğitim başlar, bitince model yüklenir |
+| Model var, boş resim var | Etiketsiz resimler tahminle doldurulur |
+| Hepsi etiketli | Düzeltmelerden sonra yeniden eğitim önerilir |
+
+Alt sınırlar keyfî değil: daha azıyla çıkan model rastgeleye yakın tahmin
+üretir ve düzeltmesi elle etiketlemekten uzun sürer.
+
+Tahminler iki eşikten geçer. %20 altı yazılmaz (gürültü, temizlemesi uzun);
+%20–50 arası yazılır ama resim inceleme kuyruğuna (`?`) girer. Otomatik kipte
+**yalnızca şüpheli** resimler işaretlenir — hepsini işaretlemek kuyruğu
+anlamsızlaştırır. Boş .txt'si olan resme model dokunmaz: kullanıcı oraya
+bakıp "nesne yok" demiştir.
+
+## Segmentation — kutulardan maske
+
+`Yapay Zekâ → Kutulardan Maske Üret`
+
+Program dikdörtgen çizdirir; segmentation poligon maske ister. Yeniden
+etiketlemek yerine mevcut kutularınız SAM (MobileSAM) ile maskeye çevrilir.
+Kutular **silinmez**, maskeler aynı `.txt` dosyasına eklenir — istediğinizde
+tespit verisine geri dönebilirsiniz.
+
+YOLO segment satırı 6+ sayı taşır (`<sınıf> x1 y1 x2 y2 ...`), kutu satırı
+tam 5. Program ikisini sayı adedine bakarak ayırır; karışık klasör güvenle
+okunur.
+
+Kutusu olmayan resme maske üretilmez: istemsiz SAM bütün sahneyi parçalara
+ayırır ve sınıfı bilinmeyen yüzlerce maske üretir.
+
+## Kurulumu denetleme
+
+```
+python main.py --selftest
+```
+
+Arayüz açmadan PyQt5, numpy, OpenCV ve onnxruntime'ı denetler, gerçek bir
+ön-işleme çağrısı yapar ve eğitim ortamını tarar; raporu ekrana ve yanına
+`oz_denetim.txt` olarak yazar. Zorunlu bir şey eksikse çıkış kodu 0 değildir.
+
+Derlenmiş `.exe` için de aynısı geçerlidir:
+
+```
+YOLO_Etiketleyici.exe --selftest
+```
+
+`URET.bat` bunu derlemeden hemen sonra kendisi çalıştırır: rapor oluşmazsa
+elindeki exe eski sürümdür ve üretim durur. "Pencere açıldı" ile "program
+çalışıyor" aynı şey değildir, bu yüzden sahte başarı kabul edilmez.
+
+Bu, `--windowed` exe'de konsol olmadığı için önemlidir: pencerenin açılması
+onnxruntime'ın exe'ye doğru gömüldüğünü göstermez, bu komut gösterir.
+
+## Ürünü üretme — tek dosya
+
+```
+URET.bat
+```
+
+İnternetli bir Windows makinesinde çift tıklanır. Baştan sona her şeyi yapar:
+Python'u bulur (yoksa kurar), paketleri kurar, **testleri çalıştırır ve
+geçmezse durur**, dağınık dosyaları temizler, kodu GitHub'a gönderir, `.exe`
+üretip içindeki bileşenleri doğrular, sonra tam çevrimdışı paketi üretip
+arşivler. 30-60 dakika sürer.
+
+Çıkan klasör internetsiz makinelere kopyalanır; orada `BASLAT.bat` yeterli.
+Kurulum, yönetici yetkisi, Python ve internet gerekmez.
+
+```
+YOLO_Etiketleyici_0.3.0/
+    YOLO_Etiketleyici.exe
+    BASLAT.bat              <- çalıştırılacak dosya
+    runtime/
+        python/             taşınabilir Python + torch + ultralytics
+        weights/            yolov8n/s/m, -seg, mobile_sam  (indirme yok)
+        ultralytics_cfg/    yazılabilir ayar klasörü, font gömülü
+        wheels/cuda/        NVIDIA varsa torch'u yükselten tekerlekler
+```
+
+**Neden taşınabilir Python, venv değil:** sanal ortamlar taşınabilir değildir;
+`pyvenv.cfg` ve `Scripts/*.exe` içinde oluşturuldukları makinenin mutlak
+yolları gömülüdür ve kopyalandıklarında `No module named encodings` ile
+düşerler. Python'un resmi *embeddable* paketi tam bunun için vardır.
+
+**GPU:** paket CPU torch ile gelir. `BASLAT.bat` ilk açılışta NVIDIA sürücüsü
+görürse paketin içindeki tekerleklerden GPU sürümünü kurar — `pip --no-index`
+ile, yani ağa çıkmadan. Denetim bir kez yapılır (`runtime/.gpu_denetlendi`).
+Tek arşiv, iki donanım.
+
 ## Hazır bir modeli elle yükleme
 
 1. `Yapay Zekâ → Model Yükle (.onnx / .pt)`
@@ -263,18 +364,19 @@ işletim sistemi için çalışır.
 
 ### 2. Derleme
 
-En kolayı, sanal ortam aktifken depodaki betiği çalıştırmak:
-
-```bat
-build_exe.bat
-```
-
-Elle yapmak isterseniz:
+Normalde `URET.bat` bunu zaten yapar. Elle yapmak isterseniz:
 
 ```bash
 pyinstaller --onefile --windowed --name "YOLO_Etiketleyici" --clean --noconfirm ^
-    --exclude-module torch --exclude-module ultralytics main.py
+    --runtime-hook rthook_preload.py ^
+    --exclude-module torch --exclude-module ultralytics ^
+    --exclude-module onnxruntime --add-data "<onnxruntime klasörü>;onnxruntime" main.py
 ```
+
+`onnxruntime` bilerek analizden çıkarılıp klasörü veri olarak gömülüyor:
+PyInstaller'ın bağımlılık analizi `onnxruntime.capi`'yi içe aktarırken erişim
+ihlaliyle çöküyor ve derleme duruyor. Çalışma anında `sys._MEIPASS` arama
+yolunda olduğu için import normal şekilde buluyor.
 
 `--exclude-module torch --exclude-module ultralytics` önemli: eğitim ortamı ayrı
 kurulduğu için bunlar exe'ye girmemeli, girerse dosya ~2 GB olur.

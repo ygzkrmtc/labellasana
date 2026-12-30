@@ -304,7 +304,7 @@ def yaml_path_value(root: str) -> str:
 
 
 def write_data_yaml(path: str, root: str, class_names: Sequence[str],
-                    include_test: bool = True) -> None:
+                    include_test: bool = True, task: str = "detect") -> None:
     """
     Ultralytics'in okuduğu data.yaml (elle yazılır, PyYAML bağımlılığı yok).
 
@@ -315,8 +315,12 @@ def write_data_yaml(path: str, root: str, class_names: Sequence[str],
     edilmez.
     """
     names = [yaml_scalar(name) for name in class_names]
+    gorev = "segment" if str(task).lower().startswith("seg") else "detect"
     lines = [
         "# YOLOv8 veri seti tanımı - Etiketleme Aracı tarafından üretildi",
+        f"# görev: {gorev}"
+        + ("   (etiketler poligon maskedir)" if gorev == "segment"
+           else "   (etiketler dikdörtgen kutudur)"),
         f"path: {yaml_path_value(root)}",
         "train: images/train",
         "val: images/val",

@@ -142,7 +142,11 @@ def load_raw(txt_path: str) -> List[Tuple[int, float, float, float, float]]:
         if not line or line.startswith("#"):
             continue
         parts = line.replace(",", ".").split()
-        if len(parts) < 5:
+        # TAM 5 alan: <sınıf> xc yc w h. Daha fazlası poligon (segment) satırıdır
+        # ve ilk dört sayısı kutu DEĞİLDİR — onu kutu diye okumak tuvale gerçekte
+        # olmayan bir dikdörtgen çizer, sonraki kayıtta da diske yazar. Karışık
+        # klasör (kutu + maske) artık olağan olduğu için bu ayrım şart.
+        if len(parts) != 5:
             continue
         try:
             cid = int(float(parts[0]))

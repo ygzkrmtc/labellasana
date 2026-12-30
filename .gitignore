@@ -49,10 +49,24 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Yerel yardimci betikler ve gunlukler (depoya girmemeli)
+# Yerel yardimci betikler ve gunlukler (depoya girmemeli).
+# Uretim hatti tek dosyadir: URET.bat — o depoda tutulur.
 YAYINLA.bat
+EXE_YAP.bat
+EXE2.bat
+EXE3.bat
+EXE4.bat
 TEMIZLE_VE_EXE.bat
+PAKET_YAP.bat
+CALISTIR.bat
+DENETLE.bat
 yayinla_log.txt
 exe_log.txt
+urun_log.txt
 /python
 /python3
+
+# Oz denetim raporu (calisma ciktisi)
+oz_denetim*.txt
+paket/
+paket_log.txt
